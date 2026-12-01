@@ -27,13 +27,16 @@ def approach(c, plan, s, move, say, log):
     """Bring the open claw to the bottle's grasp height, 10 cm short of it."""
     move("retract the arm", wrist_extension=0.0)
     move("raise to travel height", joint_lift=plan.lift_clear)
-    move("point the wrist out and open the claw", joint_wrist_yaw=plan.wrist_yaw, gripper_aperture=s["gripper_open"])
+    pitch = getattr(plan, "wrist_pitch", 0.0)
+    move("point the wrist out" + (f", tilt the claw down {abs(pitch) * 57.3:.0f} deg" if pitch else "")
+         + " and open the claw", joint_wrist_yaw=plan.wrist_yaw, joint_wrist_pitch=pitch,
+         gripper_aperture=s["gripper_open"])
     if plan.base_translate:
         move(f"line up the base ({plan.base_translate:+.3f} m)", translate_mobile_base=plan.base_translate)
     move("extend to pregrasp", wrist_extension=plan.arm_pregrasp)
     move("lower to grasp height", joint_lift=plan.lift)
     log.update(plan_lift=plan.lift, plan_arm=plan.arm_grasp, plan_base=plan.base_translate,
-               grasp_depth=getattr(plan, "grasp_depth", None))
+               grasp_depth=getattr(plan, "grasp_depth", None), grab=getattr(plan, "grab", "normal"))
 
 
 def refine(c, s, move, say, log):
@@ -100,6 +103,8 @@ def close_and_check(c, plan, s, move, say, log, tag=""):
         say("   -> SLIPPING: the grip loosened while lifted; the bottle is shifting in the claw.")
         return "slipping"
     say("   -> HELD")
+    if getattr(plan, "wrist_pitch", 0.0):
+        move("level the wrist (bottle up for the head camera)", joint_wrist_pitch=0.0)
     return "held"
 
 
@@ -108,16 +113,20 @@ def release(c, plan, s, move):
     move("open the claw", gripper_aperture=s["gripper_open"])
     move("retract the arm", wrist_extension=0.0)
     move("raise to travel height", joint_lift=plan.lift_clear)
+    move("level the wrist", joint_wrist_pitch=0.0)
 
 
 def place(c, plan, s, move):
     """Set the bottle back where it was."""
     move("raise to travel height", joint_lift=plan.lift_clear)
+    if getattr(plan, "wrist_pitch", 0.0):
+        move("tilt the claw down again", joint_wrist_pitch=plan.wrist_pitch)
     move("reach back out", wrist_extension=min(plan.arm_grasp, s["arm_max"]))
     move("lower onto the surface", joint_lift=plan.lift + 0.01)
     move("open the claw", gripper_aperture=s["gripper_open"])
     move("retract the arm", wrist_extension=0.0)
     move("raise to travel height", joint_lift=plan.lift_clear)
+    move("level the wrist", joint_wrist_pitch=0.0)
 
 
 def _r(v):

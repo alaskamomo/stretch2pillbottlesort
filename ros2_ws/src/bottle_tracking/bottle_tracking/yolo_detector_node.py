@@ -8,16 +8,21 @@ aligned depth image, and publishes the bottle's 3D position:
   /pill_bottle/detection       geometry_msgs/PointStamped  bottle center, camera frame, image timestamp
   /pill_bottle/detection_info  std_msgs/String (JSON)      confidence, pixel, depth, box
   /pill_bottle/detections_all  std_msgs/String (JSON)      EVERY pill_bottle box down to report_conf (several
-                                                           bottles, low-confidence ones), each with its 3D point
+                                                           bottles, low-confidence ones), each with its 3D point and
+                                                           "in_bin"; plus "bins": every bin box (if the model has
+                                                           a bin class) with its 3D point (the bin's near side)
   /pill_bottle/debug_image     sensor_msgs/Image           camera image with the boxes drawn (view with rqt_image_view)
-                                                           green = pill bottle, yellow = low confidence, red = no depth/too far
+                                                           green = pill bottle, yellow = low confidence, red = no depth/too far,
+                                                           blue = bin ("IN BIN" on bottles inside it)
 
 /pill_bottle/detection (the one bottle the tracker follows) is only published when a box reaches
 conf_threshold. /pill_bottle/detections_all is published for every processed frame, even with no boxes.
 
   ros2 launch bottle_tracking bottle_tracking.launch.py model_path:=/home/hello-robot/best.pt
 
-Settings (config/params.yaml): model_path, class_name, conf_threshold, imgsz, rotate_image.
+Settings (config/params.yaml): model_path, class_name, conf_threshold, imgsz, rotate_image,
+bin_class_name (bin), bin_conf_threshold. A bottle is "in_bin" when its box center is inside the bin box (the bin
+is clear, so bottles show through it) and it is at the bin's distance (in_bin_depth_min_m..max_m from the near side).
 The Stretch head camera is mounted sideways. If you trained on UPRIGHT images, keep
 rotate_image: cw (the image is turned upright before YOLO). If you trained on the raw
 sideways images, set rotate_image: none. Check with rqt_image_view on /pill_bottle/debug_image.
@@ -40,7 +45,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
 from bottle_tracking.detection_publisher import deproject
-from bottle_tracking.multi_find import box_label, box_status
+from bottle_tracking.multi_find import bin_label, bottle_in_bin, box_label, box_status
 
 
 def image_to_numpy(msg):
@@ -112,6 +117,9 @@ class YoloDetector(Node):
         self.depth_scale = p("depth_scale", 0.001).value          # 16UC1 depth is millimeters
         self.depth_offset = p("depth_offset_m", 0.02).value       # front surface -> bottle center
         self.max_depth = p("max_detect_depth_m", 3.0).value       # ignore look-alikes farther than this
+        self.bin_class = p("bin_class_name", "bin").value
+        self.bin_conf_thr = p("bin_conf_threshold", self.conf_thr).value
+        self.in_bin_range = (p("in_bin_depth_min_m", -0.10).value, p("in_bin_depth_max_m", 0.60).value)
         self.size_warned = False
         self.publish_debug = p("publish_debug_image", True).value
         color_topic = p("color_topic", "/camera/color/image_raw").value
@@ -131,6 +139,10 @@ class YoloDetector(Node):
         self.class_ids = [i for i, n in names.items() if n == self.class_name]
         if not self.class_ids:
             raise SystemExit(f"yolo_detector: class '{self.class_name}' not in model classes {names}")
+        self.bin_ids = [i for i, n in names.items() if n == self.bin_class]
+        if not self.bin_ids:
+            self.get_logger().warn(f"model has no '{self.bin_class}' class {names}: bins won't be reported "
+                                   "(use the v9 model or newer)")
 
         self.K = None
         self.last_run = 0.0
@@ -144,6 +156,7 @@ class YoloDetector(Node):
         self.sync = message_filters.ApproximateTimeSynchronizer([color_sub, depth_sub], 5, 0.05)
         self.sync.registerCallback(self.on_images)
         self.get_logger().info(f"YOLO detector ready: model={self.model_path}, class='{self.class_name}', "
+                               f"bin class={'yes' if self.bin_ids else 'NO'}, "
                                f"rotate_image={self.rotate_mode}, waiting for {color_topic} + {depth_topic}")
 
     def on_info(self, msg):
@@ -163,10 +176,23 @@ class YoloDetector(Node):
         raw_h, raw_w = color.shape[:2]
         view = np.ascontiguousarray(rotate(color, self.rotate_mode))
 
-        result = self.model(view, conf=min(self.report_conf, self.conf_thr), classes=self.class_ids,
-                            imgsz=self.imgsz, verbose=False)[0]
-        boxes = sorted(((float(b.conf[0]), [float(v) for v in b.xyxy[0]]) for b in result.boxes),
+        result = self.model(view, conf=min(self.report_conf, self.conf_thr, self.bin_conf_thr),
+                            classes=self.class_ids + self.bin_ids, imgsz=self.imgsz, verbose=False)[0]
+        found = sorted(((float(b.conf[0]), [float(v) for v in b.xyxy[0]], int(b.cls[0])) for b in result.boxes),
                        key=lambda c: -c[0])
+        boxes = [(c, b) for c, b, k in found if k in self.class_ids and c >= min(self.report_conf, self.conf_thr)]
+        bins = []
+        for conf, box, k in found:
+            if k not in self.bin_ids or conf < min(self.report_conf, self.bin_conf_thr):
+                continue
+            d, cu, cv, n_valid = self.box_depth(box, depth, raw_w, raw_h, near_side=True)
+            b = {"conf": round(conf, 3), "box": [round(v) for v in box], "pixel": [round(cu), round(cv)],
+                 "depth_m": None if d is None else round(d, 3), "depth_px": n_valid, "xyz": None}
+            if d is not None:
+                b["xyz"] = [round(v, 4) for v in deproject(cu, cv, d, self.K)]
+            b["status"] = box_status(conf, d, self.bin_conf_thr, self.max_depth)
+            bins.append(b)
+        usable_bins = [b for b in bins if b["status"] == "ok"]
 
         # Every box gets a status. The tracked bottle (/pill_bottle/detection) is the most confident box
         # that reaches conf_threshold, has good depth AND is close enough (far look-alikes are skipped).
@@ -178,6 +204,7 @@ class YoloDetector(Node):
             if d is not None:
                 e["xyz"] = [round(v, 4) for v in deproject(cu, cv, d, self.K)]
             e["status"] = box_status(conf, d, self.conf_thr, self.max_depth)
+            e["in_bin"] = any(bottle_in_bin(box, b["box"], d, b["depth_m"], self.in_bin_range) for b in usable_bins)
             entries.append(e)
         chosen = next((e for e in entries if e["status"] == "ok"), None)
         if chosen is not None:
@@ -186,7 +213,7 @@ class YoloDetector(Node):
         stamp = color_msg.header.stamp.sec + color_msg.header.stamp.nanosec * 1e-9
         self.all_pub.publish(String(data=json.dumps({
             "stamp": stamp, "frame": color_msg.header.frame_id, "conf_threshold": self.conf_thr,
-            "boxes": entries})))
+            "boxes": entries, "bins": bins, "bin_class": bool(self.bin_ids)})))
         if chosen is not None:
             x, y, z = chosen["xyz"]
             msg = PointStamped()
@@ -202,15 +229,20 @@ class YoloDetector(Node):
             self.get_logger().warn(f"pill bottle box(es) seen but not used: {why}", throttle_duration_sec=3.0)
 
         if self.publish_debug and self.dbg_pub.get_subscription_count() > 0:
+            for b in reversed(bins):                 # bins first, so the bottles inside are drawn on top
+                text, color = bin_label(b)
+                self.label(view, b["box"], text, color)
             for e in reversed(entries):              # most confident drawn last (on top)
                 text, color = box_label(e)
                 self.label(view, e["box"], text, color)
             self.dbg_pub.publish(numpy_to_image(view, color_msg.header))
 
-    def box_depth(self, box, depth, raw_w, raw_h):
+    def box_depth(self, box, depth, raw_w, raw_h, near_side=False):
         """Depth at the bottle. Tries the middle half of the box, then the whole box, then a
         slightly bigger box (nearest surface). Handles a depth image with a different size
-        than the color image by scaling pixel coordinates. Returns (depth, u, v, n_valid)."""
+        than the color image by scaling pixel coordinates. Returns (depth, u, v, n_valid).
+        near_side (the bin): the nearest surface in the whole box, the bin's near wall (the camera
+        sees through a clear bin, so the middle of the box can be the floor behind it)."""
         u1, v1, u2, v2 = box_to_raw(box, self.rotate_mode, raw_w, raw_h)
         cu, cv = (u1 + u2) / 2, (v1 + v2) / 2
         dh, dw = depth.shape[:2]
@@ -227,12 +259,13 @@ class YoloDetector(Node):
                 r = r * self.depth_scale
             return r[np.isfinite(r) & (r > 0.1) & (r < 8.0)]
 
-        for fx, use_near in ((0.5, False), (1.0, False), (1.5, True)):
+        tries = ((1.0, True),) if near_side else ((0.5, False), (1.0, False), (1.5, True))
+        for fx, use_near in tries:
             valid = valid_in(fx)
             if valid.size >= 10:
                 # in the bigger box, the bottle is the NEAREST thing (background is farther)
                 d = float(np.percentile(valid, 20)) if use_near else float(np.median(valid))
-                return d + self.depth_offset, cu, cv, int(valid.size)
+                return d + (0.0 if near_side else self.depth_offset), cu, cv, int(valid.size)
         return None, cu, cv, int(valid.size)
 
     @staticmethod

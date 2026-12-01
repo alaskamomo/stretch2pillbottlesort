@@ -7,7 +7,8 @@ import types
 
 import numpy as np
 
-from bottle_tracking.multi_find import GREEN, RED, YELLOW, bottle_lines, box_label, box_status, cluster, score
+from bottle_tracking.multi_find import (BLUE, GREEN, RED, YELLOW, bin_label, bin_lines, bottle_in_bin, bottle_lines,
+                                        box_label, box_status, cluster, score)
 
 
 def sight(x, y, z=0.0, conf=0.8, view=1, status="ok"):
@@ -67,7 +68,7 @@ def test_score():
 # ---------------------------------------------------------------- the sweep, with a fake head and camera
 
 def _stub_ros():
-    if importlib.util.find_spec("rclpy") is not None:
+    if "rclpy" in sys.modules or importlib.util.find_spec("rclpy") is not None:    # real ROS, or already stubbed
         return
 
     class _Any:
@@ -147,3 +148,100 @@ def test_sweep_finds_two_bottles_and_a_low_confidence_one(tmp_path, capsys):
     assert score(2, bottles)[0] == "SUCCESS"
     big = t2.mosaic([p[1] for p in pics])
     assert big.shape[0] == 2 * 480
+
+
+# ---------------------------------------------------------------- the bin (v9 model has a "bin" class)
+
+def test_bottle_in_bin_by_box_and_depth():
+    bin_box = (100, 200, 400, 420)
+    assert bottle_in_bin((180, 260, 230, 340), bin_box)                              # center inside, no depth
+    assert not bottle_in_bin((420, 260, 470, 340), bin_box)                          # beside the bin
+    assert bottle_in_bin((180, 260, 230, 340), bin_box, 1.45, 1.30)                  # 15 cm past the near wall
+    assert not bottle_in_bin((180, 260, 230, 340), bin_box, 2.40, 1.30)              # far behind the clear bin
+    assert not bottle_in_bin((180, 260, 230, 340), bin_box, 1.00, 1.30)              # in front of it
+    assert bottle_in_bin((180, 260, 230, 340), bin_box, 1.45, None)                  # bin depth unknown
+
+
+def test_bin_and_in_bin_labels():
+    assert bin_label({"conf": 0.95, "depth_m": 1.3, "status": "ok"}) == ("bin 0.95  1.30 m", BLUE)
+    assert bin_label({"conf": 0.3, "depth_m": 1.3, "status": "low_conf"})[1] == YELLOW
+    text, color = box_label({"conf": 0.9, "depth_m": 1.4, "status": "ok", "in_bin": True})
+    assert text.endswith("IN BIN") and color == GREEN
+
+
+def test_in_bin_vote_only_counts_views_where_the_bin_was_visible():
+    s = [dict(sight(1.0, 0.0, view=1), in_bin=True, bin_visible=True),
+         dict(sight(1.0, 0.0, view=2), in_bin=False, bin_visible=False),     # bin out of the picture: no vote
+         dict(sight(1.02, 0.0, view=3), in_bin=False, bin_visible=False),
+         dict(sight(2.0, 1.0, view=1), in_bin=False, bin_visible=True)]
+    near, far = cluster(s)
+    assert near["in_bin"] and not far["in_bin"]
+    assert not cluster([sight(1.0, 0.0)])[0]["in_bin"]                   # never saw a bin
+
+
+def test_bin_lines():
+    bins = cluster([sight(1.3, 0.5, conf=0.95, view=v) for v in (1, 2, 3)], 0.35)
+    bottles = cluster([dict(sight(1.3, 0.5), in_bin=True, bin_visible=True),
+                       dict(sight(1.0, -1.0, view=2), in_bin=False, bin_visible=True),
+                       dict(sight(2.0, 1.0, view=3), in_bin=False, bin_visible=True),
+                       dict(sight(3.0, 0.0, conf=0.2, view=4, status="low_conf"), in_bin=True, bin_visible=True)])
+    lines = bin_lines(bins, bottles, 0.5)
+    assert lines[0].startswith("Bin at x=11.30 y=0.50") and "seen 3x in 3 views" in lines[0]
+    assert lines[-1] == "Pill bottles in the bin: 1 | outside the bin: 2"     # low-confidence one doesn't count
+    report = bottle_lines(bottles, 0.5, bin_seen=True)
+    assert sum("IN THE BIN" in l for l in report) == 1 and sum("outside the bin" in l for l in report) == 2
+    empty = cluster([dict(sight(1.0, -1.0), in_bin=False, bin_visible=True)])
+    assert bin_lines(bins, empty, 0.5)[-1] == "Pill bottles in the bin: none | outside the bin: 1"
+    assert bin_lines([], bottles, 0.5) == ["Bin: NOT seen"]
+    weak = cluster([sight(1.3, 0.5, conf=0.3, status="low_conf")], 0.35)
+    assert bin_lines(weak, bottles, 0.5)[0].startswith("Bin: NOT seen (possible bin")
+
+
+def test_sweep_finds_the_bin_and_counts_bottles_in_and_out(tmp_path):
+    _stub_ros()
+    from bottle_tracking.testers import t2_find_tester as t2
+
+    head = {"pan": 0.0}
+
+    class Robot:
+        fixed_frame, base_frame = "odom", "base_link"
+
+        def move_head_and_wait(self, pan, tilt):
+            head["pan"] = pan
+            return True
+
+        def point_to(self, p, frm, to):
+            return (p[0] + 5.0, p[1], p[2]) if to == "odom" else p
+
+    class Snap:
+        def write(self, name, img):
+            return str(tmp_path / f"{name}.png")
+
+    tr = object.__new__(t2.FindTester)
+    tr.robot, tr.snap = Robot(), Snap()
+    tr.mem = types.SimpleNamespace(set_tracking=lambda on: None)
+    tr.pans, tr.tilts = [0.7, 0.0, -0.7], [-0.45]
+    tr.dwell = tr.settle = 0.0
+    tr.radius, tr.bin_radius, tr.min_z, tr.max_z, tr.max_dist, tr.conf_thr = 0.10, 0.35, -0.05, 1.40, 4.0, 0.5
+    tr.n_frames = 0
+    tr.now = lambda: 0.0
+
+    def frames_since(t):
+        if head["pan"] == 0.0:        # the bin with two bottles in it
+            bins = [{"conf": 0.95, "xyz": [1.3, 0.0, 0.1], "status": "ok"}]
+            boxes = [{"conf": 0.9, "xyz": [1.45, 0.05, 0.1], "status": "ok", "in_bin": True},
+                     {"conf": 0.8, "xyz": [1.45, -0.12, 0.1], "status": "ok", "in_bin": True}]
+        elif head["pan"] == 0.7:      # one bottle on the floor, bin not in the picture
+            bins, boxes = [], [{"conf": 0.85, "xyz": [1.0, 1.0, 0.0], "status": "ok"}]
+        else:
+            bins, boxes = [], []
+        return [(1.0, "camera", boxes, bins)] * 3
+    tr.frames_since = frames_since
+    tr.best_picture_since = lambda t: np.zeros((640, 360, 3), np.uint8)
+
+    sightings, no_pos, pics, n, secs = tr.sweep("T2_bin")
+    bottles = cluster(sightings, tr.radius)
+    bins = cluster(tr.bin_sightings, tr.bin_radius)
+    lines = bin_lines(bins, bottles, tr.conf_thr)
+    assert len(bottles) == 3 and len(bins) == 1
+    assert lines[0].startswith("Bin at x=6.30") and lines[-1] == "Pill bottles in the bin: 2 | outside the bin: 1"

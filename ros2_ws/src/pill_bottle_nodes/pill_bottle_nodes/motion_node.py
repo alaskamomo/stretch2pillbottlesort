@@ -22,6 +22,7 @@ LIMITS = {
     "joint_lift": (0.0, 1.1),
     "wrist_extension": (0.0, 0.52),
     "joint_wrist_yaw": (-1.75, 4.0),
+    "joint_wrist_pitch": (-1.57, 0.56),
     "joint_head_pan": (-4.0, 1.7),
     "joint_head_tilt": (-1.5, 0.5),
     "gripper_aperture": (-0.03, 0.10),

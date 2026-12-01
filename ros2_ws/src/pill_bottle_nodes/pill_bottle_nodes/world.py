@@ -404,6 +404,16 @@ def corridor_blocked(points_robot, distance, s=None):
     return min(ahead) if ahead else None
 
 
+def rear_blocked(points_robot, distance, s=None):
+    """Same check for backing up `distance` m: any lidar point in the strip behind the robot. Returns the nearest
+    such point's distance behind, or None."""
+    s = dict(WORLD_SETTINGS, **(s or {}))
+    half = s["robot_radius_m"]
+    reach = abs(distance) + s["stop_distance_m"]
+    behind = [-p[0] for p in points_robot if p is not None and -reach < p[0] < 0.0 and abs(p[1]) < half]
+    return min(behind) if behind else None
+
+
 # ---------------- T12: dropping into the bin ----------------
 
 def plan_drop(bin_xyz, rim_z, ext, lift, g0, p, drop_clearance=0.08):

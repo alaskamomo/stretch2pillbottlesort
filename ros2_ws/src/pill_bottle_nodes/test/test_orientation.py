@@ -75,3 +75,29 @@ def test_noisy_few_points_is_where_vision_should_help():
     v = {"label": "upright", "conf": 0.92, "age_s": 0.3}
     got, source, _ = fuse_orientation(info["tilt_deg"], len(pts), v, S)
     assert got == "upright" and source in ("both", "vision")
+
+
+# ---------------- T17 bin trials: how many bottles are in the bin, and how each one sits ----------------
+from pill_bottle_nodes.orientation import center_in, parse_bin_truth, score_bin_frames
+
+
+def test_center_in_bin_box():
+    assert center_in((10, 10, 20, 30), (0, 0, 50, 50))
+    assert not center_in((60, 10, 70, 30), (0, 0, 50, 50))
+
+
+def test_parse_bin_truth():
+    assert parse_bin_truth("bul") == ["lying", "upright"]
+    assert parse_bin_truth("BL ") == ["lying"]
+    assert parse_bin_truth("u") is None and parse_bin_truth("b") is None and parse_bin_truth("bx") is None
+
+
+def test_score_bin_frames():
+    truth = ["lying", "upright"]
+    frames = [["upright", "lying"]] * 6 + [["upright"]] * 4             # most frames see both
+    assert score_bin_frames(truth, frames) == ("SUCCESS", ["lying", "upright"], 2)
+    assert score_bin_frames(truth, [["upright"]] * 5)[0] == "MISCOUNT"  # touching bottles merged into one
+    assert score_bin_frames(truth, [["upright"]] * 5)[2] == 1
+    assert score_bin_frames(truth, [["upright", "upright"]] * 5) == ("MISS", ["upright", "upright"], 1)
+    assert score_bin_frames(truth, [[]] * 5)[0] == "NOT_FOUND"
+    assert score_bin_frames(truth, [])[0] == "NOT_FOUND"

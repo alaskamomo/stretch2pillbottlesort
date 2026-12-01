@@ -11,4 +11,6 @@ float64 arm_pregrasp  # arm extension with the end caps pregrasp_gap short of th
 float64 arm_grasp     # arm extension with the bottle in the middle of the fingers (m)
 float64 grasp_depth   # how far past the end caps arm_grasp reaches (m)
 float64 wrist_yaw     # rad
+float64 wrist_pitch   # rad, 0 = straight; negative = claw tilted down (drop-claw grab)
+string grab           # normal | drop_claw
 string message

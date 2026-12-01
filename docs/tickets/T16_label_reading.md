@@ -1,4 +1,6 @@
-# T16: Read the pill bottle label at the head camera
+# T16: Read the pill bottle label at the head camera (component)
+
+Replaces: T8 (claw camera vs head camera; head camera chosen).
 
 ## What this test does
 With the bottle held up to the head camera, the robot reads the drug name and strength. If a view doesn't give

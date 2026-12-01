@@ -79,17 +79,17 @@ The arm and wrist will move, so clear the right side of the robot first. This sa
 |---|---|
 | T1a find + plan (no motion) | `ros2 run bottle_tracking t1a_plan_tester --ros-args --params-file $P -p trials:=3` |
 | T1b find + plan + drive + grab | `ros2 run bottle_tracking t1b_execute_tester --ros-args --params-file $P -p trials:=3` |
-| T2 find every bottle + positions + pictures | `ros2 run bottle_tracking t2_find_tester --ros-args --params-file $P -p trials:=5` (prints a live link) |
+| T2 find every bottle + positions + pictures, the bin, bottles in/outside it | `ros2 run bottle_tracking t2_find_tester --ros-args --params-file $P -p trials:=5` (prints a live link; the bin needs the v9 model) |
 | T3a live distance | `ros2 run bottle_tracking t3a_distance_tester --ros-args --params-file $P`, then view `/pill_bottle/live_view` |
 | T3b watch while moving | `ros2 run bottle_tracking t3b_tracking_tester --ros-args --params-file $P -p trials:=3` |
 | T3c remember after moving | `ros2 run bottle_tracking t3c_remember_tester --ros-args --params-file $P -p trials:=3` |
 | T3d move if approved, then grip | `ros2 run bottle_tracking t3d_grip_tester --ros-args --params-file $P -p trials:=3` |
 | T16 label reading | `ros2 run pill_bottle_nodes test_label` (stage:=label) |
-| T17 orientation | `ros2 run pill_bottle_nodes test_orientation` (stage:=orientation) |
+| T17 orientation | `ros2 run pill_bottle_nodes test_orientation` (stage:=orientation). Bin trials (no grasping): bottles in the bin, type `b` + a letter per bottle (e.g. `bul`); it counts them and says each one's position |
 | T6 detection range | `ros2 run pill_bottle_nodes test_range` (stage:=range, prints a live link, Enter records a spot); live view only: `live_view` |
 | T11 / T12 / T13 / T18 | `test_bin_detection` / `test_bin_drop` / `test_obstacles` / `test_world` (pill_bottle_nodes) |
 | T19a / T19b | `t19a_orientation_plan` (stage:=arm) / `t19b_orientation_grasp` (stage:=full) |
-| T15 full run | `ros2 run pill_bottle_nodes demo_run` (stage:=full, lidar on) |
+| T15 full run | `ros2 run pill_bottle_nodes demo_run` (stage:=full, lidar on). Ends with the bin check: drives up to the bin, counts the bottles in it; all there = backs up 0.30 m and stops, missing = finds and brings them, counts again (up to 3 times) |
 | T4, T7, T9, T10 (by hand) | `python3 testing/run_manual_test.py T7` (any test ID) |
 | Results | `python3 testing/summarize_results.py --session latest` (add `--markdown` for GitHub) |
 

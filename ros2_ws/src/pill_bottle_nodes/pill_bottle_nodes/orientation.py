@@ -60,3 +60,41 @@ def fuse_orientation(tilt_deg, num_points, vision, s, upright_max_deg=30.0, lyin
     if depth_is_clear(tilt_deg, num_points, s, upright_max_deg, lying_min_deg):
         return d, "depth", False
     return v, "vision", False
+
+
+# ---------------- bottles in the bin (T17 bin trials) ----------------
+# The bin is clear, so the camera sees bottles inside it, but depth through the plastic is unreliable: in the bin
+# the vision model's answer is the one used. A bottle is in the bin when its box center is inside the bin's box.
+
+def center_in(box, other):
+    """box, other: (x1, y1, x2, y2). Is box's center inside other?"""
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    return other[0] <= cx <= other[2] and other[1] <= cy <= other[3]
+
+
+BIN_TRUTH_LETTERS = {"u": "upright", "l": "lying", "t": "tilted"}
+
+
+def parse_bin_truth(answer):
+    """'bul' -> ['lying', 'upright'] (b = in the bin, then one letter per bottle in it). None if not a bin answer."""
+    a = answer.strip().lower()
+    if not a.startswith("b") or len(a) < 2 or any(ch not in BIN_TRUTH_LETTERS for ch in a[1:]):
+        return None
+    return sorted(BIN_TRUTH_LETTERS[ch] for ch in a[1:])
+
+
+def score_bin_frames(truth, frames):
+    """truth: sorted labels of the bottles really in the bin. frames: per frame, the labels the model gave the
+    bottles it saw in the bin. -> (outcome, seen, right): seen = the most common answer over the frames (sorted
+    labels), right = how many bottles it got right (count and orientation). SUCCESS only when seen == truth."""
+    from collections import Counter
+    answers = [tuple(sorted(f)) for f in frames]
+    if not answers:
+        return "NOT_FOUND", [], 0
+    seen = list(Counter(answers).most_common(1)[0][0])
+    right = sum((Counter(seen) & Counter(truth)).values())
+    if seen == truth:
+        return "SUCCESS", seen, right
+    if not seen:
+        return "NOT_FOUND", seen, right
+    return ("MISCOUNT" if len(seen) != len(truth) else "MISS"), seen, right

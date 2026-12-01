@@ -3,15 +3,16 @@
 #   plan_sequence   runs the real grasp planner (geometry.plan_grasp) the way task_manager does: turn/drive the
 #                   base, look again, plan again... until it says "reach". Here the base moves are SIMULATED
 #                   (the bottle is moved into the new base frame), so T19a can show the whole plan without moving.
-#   check_plan      checks the final plan matches the orientation:
-#                     upright -> side grab low on the bottle     lying -> claw across it, bottle along the arm
-#                     tilted  -> grab at the bottle's center      too high/low -> "out of range", no grab
+#   check_plan      checks the final plan uses the right one of the TWO grabs:
+#                     upright                      -> normal grab (wrist straight, side grab low on the bottle)
+#                     upright but too low for that -> drop the claw (wrist tilted down)
+#                     knocked over / lying, tilted -> drop the claw, bottle lined up along the arm
+#                     too high                     -> "out of range", no grab
 import math
 
-from .geometry import plan_grasp, wrap
+from .geometry import GRAB_NAMES, PLANNER_SETTINGS, choose_grab, plan_grasp, wrap
 
-PLAN_TYPES = {"upright": "side grab, low on the bottle", "lying": "claw across the bottle, bottle along the arm",
-              "tilted": "grab at the bottle's center height"}
+PLAN_TYPES = GRAB_NAMES
 
 
 def move_base(point, axis_yaw, step, amount):
@@ -49,9 +50,10 @@ def plan_sequence(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p, ma
                 base_moves=len(steps) - 1, reason=f"still not in reach after {max_moves} base moves")
 
 
-def grip_height(plan, lift, g0):
-    """Height (base_link z) the grasp center will be at, from the plan's lift."""
-    return g0[2] + (plan["lift"] - lift)
+def grip_height(plan, lift, g0, p=None):
+    """Height (base_link z) the grasp center will be at, from the plan's lift (a tilted wrist lowers it)."""
+    L = (p or PLANNER_SETTINGS)["wrist_pitch_length"]
+    return g0[2] + (plan["lift"] - lift) - L * math.sin(-plan.get("wrist_pitch", 0.0))
 
 
 def check_plan(orientation, seq, surface_z, lift, g0, p, tol=0.01):
@@ -59,8 +61,16 @@ def check_plan(orientation, seq, surface_z, lift, g0, p, tol=0.01):
     if not seq["ok"]:
         return False, "no plan", [seq["reason"]]
     final = seq["final"]
-    gz = grip_height(final, lift, g0)
+    gz = grip_height(final, lift, g0, p)
     reasons = []
+    orient = "upright" if orientation == "upright" else "lying"      # tilted is grabbed like a knocked-over bottle
+    grab, pitch, want_gz, _, _ = choose_grab(orient, surface_z, lift, g0, p)
+    used = final.get("grab", "normal")
+    kind = PLAN_TYPES.get(used, used)
+    if used != grab:
+        reasons.append(f"used '{used}', expected '{grab}' for a {orientation} bottle here")
+    if abs(final.get("wrist_pitch", 0.0) - pitch) > 1e-6:
+        reasons.append(f"wrist pitch {final.get('wrist_pitch', 0.0):.2f} rad, expected {pitch:.2f}")
     if not (p["arm_min_grasp"] - 1e-9 <= final["arm_grasp"] - final["grasp_depth"] and final["arm_grasp"] <= p["arm_max"] + 1e-9):
         reasons.append(f"arm {final['arm_grasp']:.2f} m is outside {p['arm_min_grasp']}-{p['arm_max']} m")
     if not (p["lift_min"] - 1e-9 <= final["lift"] <= p["lift_max"] + 1e-9):
@@ -68,27 +78,15 @@ def check_plan(orientation, seq, surface_z, lift, g0, p, tol=0.01):
     if final["lift_clear"] < final["lift"] - 1e-9:
         reasons.append("travel height is below the grasp height")
     above = gz - surface_z
-    if orientation == "upright":
-        want = max(p["grasp_frac_upright"] * p["bottle_length"], p["min_table_clearance"])
-        kind = PLAN_TYPES["upright"]
-        if abs(above - want) > tol:
-            reasons.append(f"grip {above * 100:.1f} cm above the surface, expected {want * 100:.1f} cm")
-        if above > p["bottle_length"] / 2 + tol:
-            reasons.append("grip is above the middle of the bottle (would hide the label / slip)")
-    elif orientation == "lying":
-        want = max(p["bottle_radius"], p["lying_min_clear"])
-        kind = PLAN_TYPES["lying"]
-        if abs(above - want) > tol:
-            reasons.append(f"grip {above * 100:.1f} cm above the surface, expected {want * 100:.1f} cm")
+    if abs(gz - want_gz) > tol:
+        reasons.append(f"grip {above * 100:.1f} cm above the surface, expected {(want_gz - surface_z) * 100:.1f} cm")
+    if grab == "normal" and above > p["bottle_length"] / 2 + tol:
+        reasons.append("grip is above the middle of the bottle (would hide the label / slip)")
+    if orient == "lying":
         off = abs(wrap(seq["axis_yaw"] - math.pi / 2))
         off = min(off, math.pi - off)                 # a bottle's axis has no front/back
         if math.degrees(off) > p["lying_align_deg"] + 0.5:
             reasons.append(f"bottle is {math.degrees(off):.0f} deg off the arm line (limit {p['lying_align_deg']:.0f})")
-    else:
-        kind = PLAN_TYPES["tilted"]
-        want = max(seq["bottle"][2], surface_z + p["min_table_clearance"])
-        if abs(gz - want) > tol:
-            reasons.append(f"grip at {gz:.3f} m, expected the bottle's center {want:.3f} m")
     if abs(seq["bottle"][0] - g0[0]) > p["drive_tol"] + 1e-6:
         reasons.append(f"arm is {abs(seq['bottle'][0] - g0[0]) * 100:.1f} cm off the bottle along the base")
     return not reasons, kind, reasons
@@ -104,7 +102,8 @@ def describe(seq, lift, g0):
             lines.append(f"{i}. drive the base {st['base_translate']:+.2f} m   ({st['message']})")
         elif st["success"]:
             gz = grip_height(st, lift, g0)
-            lines.append(f"{i}. reach: lift {st['lift']:.3f} m (grip at {gz:.3f} m), arm {st['arm_pregrasp']:.3f} -> "
+            grab = PLAN_TYPES.get(st.get("grab", "normal"), "")
+            lines.append(f"{i}. {grab}: lift {st['lift']:.3f} m (grip at {gz:.3f} m), arm {st['arm_pregrasp']:.3f} -> "
                          f"{st['arm_grasp']:.3f} m, line up base {st['base_translate']:+.3f} m, close, lift, hold")
         else:
             lines.append(f"{i}. NO PLAN: {st['message']}")

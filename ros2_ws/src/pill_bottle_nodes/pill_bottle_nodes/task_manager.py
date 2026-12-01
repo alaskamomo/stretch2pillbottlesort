@@ -68,7 +68,7 @@ class TaskManager:
 
     def stow_for_base(self):
         self.move("retract the arm", wrist_extension=0.0)
-        self.move("stow the wrist", joint_wrist_yaw=self.p["wrist_stow"])
+        self.move("stow the wrist", joint_wrist_yaw=self.p["wrist_stow"], joint_wrist_pitch=0.0)
 
     # ---------- stages ----------
     def find(self):

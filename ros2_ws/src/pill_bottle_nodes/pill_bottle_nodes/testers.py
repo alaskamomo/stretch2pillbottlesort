@@ -656,6 +656,51 @@ def test_label():
 
 # ---------------- T17: orientation (depth fit vs vision model vs combined) ----------------
 
+def _bin_trial(c, answer, p, results, tally, parse_bin_truth, score_bin_frames):
+    """T17 bin trial: how many bottles are in the bin and how is each one sitting (vision model). No grasping."""
+    import json
+    truth = [] if answer in ("b0", "b") else parse_bin_truth(answer)
+    if truth is None:
+        print("  in the bin: type b + one letter per bottle (u / l / t), e.g. bl or bul; b0 = empty bin")
+        return
+    frames, confs, bin_seen, last = [], [], 0, None
+    end = time.time() + 4.0 * int(p["frames"])
+    while len(frames) < int(p["frames"]) and time.time() < end:
+        vm = c.wait_for("orientation_vision", 1.0, newer_than=time.time() - 1.0)
+        if vm is None:
+            continue
+        v = json.loads(vm.data)
+        if v.get("stamp") == last:                      # same camera frame as last time
+            time.sleep(0.1)
+            continue
+        last = v.get("stamp")
+        bin_seen += bool(v.get("bin_seen"))
+        inside = [b for b in v.get("bottles", []) if b.get("in_bin") and b.get("label")]
+        frames.append([b["label"] for b in inside])
+        confs += [b["conf"] for b in inside]
+    if not bin_seen:
+        print("  NOT_FOUND: no bin in view (head pointed at it? v11 model with the bin class loaded?)")
+        if results:
+            results.log("NOT_FOUND", "bin_" + ("_".join(truth) or "empty"), {"bin_seen_frames": 0})
+        return
+    outcome, seen, right = score_bin_frames(truth, frames)
+    if not truth:                                        # empty bin: right = nothing seen in it
+        outcome = "SUCCESS" if not seen else "MISCOUNT"
+    cnt = lambda labels, k: sum(1 for x in labels if x == k)
+    say = lambda labels: (f"{len(labels)} in the bin (" + ", ".join(f"{cnt(labels, k)} {k}" for k in
+                          ("upright", "lying", "tilted") if cnt(labels, k)) + ")") if labels else "bin empty"
+    print(f"  truth: {say(truth)} | robot: {say(seen)} -> {outcome}")
+    tally["bin_trials"][0] += outcome == "SUCCESS"
+    tally["bin_trials"][1] += 1
+    tally["bin_bottles"][0] += right
+    tally["bin_bottles"][1] += len(truth)
+    if results:
+        results.log(outcome, "bin_" + ("_".join(truth) or "empty"),
+                    {"in_bin_true": len(truth), "in_bin_seen": len(seen), "positions_seen": "_".join(seen),
+                     "bottles_right": right, "confidence": round(statistics.mean(confs), 3) if confs else None,
+                     "bin_seen_frames": bin_seen, "frames": len(frames)})
+
+
 def test_orientation():
     """T17: is the bottle upright or lying? Compares the depth fit, the vision model and the combined answer.
 
@@ -664,11 +709,16 @@ def test_orientation():
 
     Each trial: you place the bottle and type how it really is (u / l / t); it watches 10 frames.
     SUCCESS = the combined orientation (what the grasp planner gets) matches. Logged to T17.csv.
+
+    Bin trials (no grasping): put bottle(s) IN the bin, point the head at it, and type b + one letter per bottle in
+    the bin, e.g. bl (one lying), bul (one upright + one lying), b0 (empty bin). It counts the bottles
+    in the bin and says each one's position (vision model: depth through the clear bin isn't used).
+    SUCCESS = right count AND right positions.
     """
     import json
     from collections import Counter
 
-    from .orientation import depth_label
+    from .orientation import depth_label, parse_bin_truth, score_bin_frames
 
     c = start("test_orientation")
     params = {"trials": 10, "frames": 10, "upright_max_deg": 30.0, "lying_min_deg": 60.0,
@@ -678,13 +728,17 @@ def test_orientation():
     p = {k: c.get_parameter(k).value for k in params}
     truth_names = {"u": "upright", "l": "lying", "t": "tilted"}
     results = _results_logger(p["repo_testing_dir"], "T17", "Orientation: depth vs vision vs combined")
-    tally = {"depth": [0, 0], "vision": [0, 0], "combined": [0, 0]}
+    tally = {"depth": [0, 0], "vision": [0, 0], "combined": [0, 0], "bin_trials": [0, 0], "bin_bottles": [0, 0]}
     try:
         for trial in range(1, int(p["trials"]) + 1):
             a = input(f"\nTrial {trial}: place the bottle, then type how it really is "
-                      "(u = upright, l = lying/knocked over, t = tilted, q = quit): ").strip().lower()
+                      "(u = upright, l = lying/knocked over, t = tilted; in the bin: b + a letter per bottle, "
+                      "e.g. bul, or b0 = empty bin; q = quit): ").strip().lower()
             if a.startswith("q"):
                 break
+            if a.startswith("b"):
+                _bin_trial(c, a, p, results, tally, parse_bin_truth, score_bin_frames)
+                continue
             truth = truth_names.get(a[:1])
             if truth is None:
                 print("  type u, l or t")
@@ -722,7 +776,8 @@ def test_orientation():
                 results.log(outcome, truth, metrics)
         print("\nAccuracy so far (this session):")
         for k, (right, n) in tally.items():
-            print(f"  {k:8s} {right}/{n}" + (f"  ({100 * right / n:.0f}%)" if n else ""))
+            if n:
+                print(f"  {k:11s} {right}/{n}  ({100 * right / n:.0f}%)")
         print("If vision beats depth on lying/elevated bottles, the combined answer should follow it there.")
     finally:
         c.close()

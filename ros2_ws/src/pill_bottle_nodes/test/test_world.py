@@ -14,7 +14,7 @@ from pill_bottle_nodes.geometry import PLANNER_SETTINGS as P
 from pill_bottle_nodes.mission import Mission
 from pill_bottle_nodes.world import (WORLD_SETTINGS as S, WorldMemory, corridor_blocked, path_to_moves, plan_drop,
                                      plan_path, report_lines, scan_clusters, scan_points, seg_point_dist, stand_spot,
-                                     to_robot, to_world, bin_from_points)
+                                     to_robot, to_world, bin_from_points, rear_blocked)
 
 CLEAR = S["robot_radius_m"] + S["clearance_m"]
 
@@ -207,6 +207,7 @@ class Room:
         self.drift = drift
         self.collisions = 0
         self.path = [tuple(self.true[:2])]
+        self.binned = []                               # bottles dropped in the bin: the camera sees them through it
 
     def move(self, kind, amount):
         if kind == "rotate":
@@ -233,7 +234,8 @@ class Room:
     def camera(self, pan, fov=math.radians(42), max_range=3.0, noise=0.02):
         """What the head camera sees at this pan: (kind, xyz in odom as the robot believes it)."""
         out = []
-        items = [("bottle", k, v) for k, v in self.bottles.items()] + [("bin", "bin", self.bin)]
+        items = [("bottle", k, v) for k, v in self.bottles.items()] + [("bin", "bin", self.bin)] + \
+            [("bottle", f"in_bin_{i}", v) for i, v in enumerate(self.binned)]
         for kind, key, xy in items:
             rel = to_robot(tuple(self.true), xy)
             ang = math.atan2(rel[1], rel[0])
@@ -259,9 +261,13 @@ class Room:
 class SimIO:
     """The `io` mission.Mission drives, backed by the simulated Room (same interface as world_robot.RosIO)."""
 
-    def __init__(self, room):
+    def __init__(self, room, miss_drops=()):
         self.room = room
         self.dropped = 0
+        self.miss_drops = set(miss_drops)              # these drops (0 = first) land BESIDE the bin, not in it
+        self.held = None
+        self.picks_at_bin = 0                          # tried to grab something sitting in the bin (must stay 0)
+        self.moves = []
 
     def pose(self):
         return tuple(float(v) for v in self.room.odom)
@@ -278,15 +284,19 @@ class SimIO:
         return scan_points(ranges, a0, inc)
 
     def rotate(self, rad):
+        self.moves.append(("rotate", rad))
         self.room.move("rotate", rad)
 
     def translate(self, m):
+        self.moves.append(("translate", m))
         self.room.move("translate", m)
 
     def pick(self, item):
         """Look toward the saved spot; grab the bottle seen closest to it (the grasp planner's job on the robot)."""
+        if math.hypot(item["xyz"][0] - self.room.bin[0], item["xyz"][1] - self.room.bin[1]) < 0.3:
+            self.picks_at_bin += 1
         rel = to_robot(self.pose(), item["xyz"][:2])
-        seen = [o for o in self.room.camera(math.atan2(rel[1], rel[0])) if o[0] == "bottle"]
+        seen = [o for o in self.room.camera(math.atan2(rel[1], rel[0])) if o[0] == "bottle" and o[1] in self.room.bottles]
         near = [o for o in seen if math.hypot(o[2][0] - item["xyz"][0], o[2][1] - item["xyz"][1]) < 0.3]
         if not near:
             return {"status": "missing", "why": "not at the saved spot"}
@@ -295,20 +305,28 @@ class SimIO:
         return {"status": "picked", "xyz": best[2], "orientation": "upright"}
 
     def drop(self, bin_item):
+        """Always says it worked (the robot can't feel a bad drop); a missed one lands on the floor beside the bin."""
+        if self.dropped in self.miss_drops:
+            away = math.atan2(self.room.true[1] - self.room.bin[1], self.room.true[0] - self.room.bin[0]) + math.pi / 2
+            self.room.bottles[f"missed_{self.dropped}"] = self.room.bin + 0.45 * np.array([math.cos(away),
+                                                                                          math.sin(away)])
+        else:
+            self.room.binned.append(self.room.bin + self.room.rng.uniform(-0.06, 0.06, 2))
         self.dropped += 1
         return True
 
     def count_in_bin(self, bin_item):
-        return self.dropped
+        """What the head camera counts in the bin: the bottles really in it."""
+        return len(self.room.binned)
 
 
 def look_around(room, mem):
     Mission(SimIO(room), mem, say=lambda t: None).look_around()
 
 
-def run_mission(room, expected):
+def run_mission(room, expected, **io_kw):
     mem = WorldMemory(expected=expected)
-    m = Mission(SimIO(room), mem, say=lambda t: None)
+    m = Mission(SimIO(room, **io_kw), mem, say=lambda t: None)
     m.run()
     return mem, m
 
@@ -407,3 +425,59 @@ def test_map_picture(tmp_path):
     img = draw_map(mem, tuple(room.odom), room.path, title="T18 sim")
     assert img.shape == (600, 600, 3) and (img != 255).any()
     assert cv2.imwrite(str(tmp_path / "map.png"), img)
+
+
+# ---------------- demo bin check: count in the bin, back up, or go get the missing ones ----------------
+
+def test_rear_blocked():
+    assert rear_blocked([(-0.4, 0.0)], 0.3) == 0.4
+    assert rear_blocked([(-0.4, 0.5), (0.3, 0.0), None], 0.3) is None          # beside it / ahead of it
+    assert rear_blocked([(-1.5, 0.0)], 0.3) is None                           # far behind
+
+
+def test_bin_check_counts_all_backs_up_and_stops():
+    room = Room(**ROOM, drift=0.005, seed=3)
+    mem, mission = run_mission(room, 3)
+    io = mission.io
+    assert mem.summary()["in_bin"] == 3 and mem.bin_camera_count == 3 and mission.stats["bin_checks"] == 1
+    assert io.moves[-1] == ("translate", -mission.s["bin_backup_m"])          # backed up last, then stopped
+    assert "Backed up" in mission.log[-1][1] and room.collisions == 0
+    near = math.hypot(*(np.array(mission.io.pose()[:2]) - mem.bin()["xyz"][:2]))
+    assert near < mission.s["bin_check_stand_off_m"] + mission.s["bin_backup_m"] + 0.1
+
+
+def test_bottles_already_in_the_bin_are_never_picked_again():
+    room = Room(**ROOM, drift=0.005, seed=3)
+    mem, mission = run_mission(room, 3)
+    assert mission.io.picks_at_bin == 0
+    assert len(mem.of_type("bottle")) == 3                                    # no extra "bottles" from inside the bin
+
+
+def test_a_drop_that_misses_the_bin_still_ends_with_every_bottle_in_it():
+    room = Room(**ROOM, drift=0.005, seed=3)
+    mem, mission = run_mission(room, 3, miss_drops={1})
+    assert len(room.binned) == 3 and mem.bin_camera_count == 3, (len(room.binned), mission.log[-8:])
+    assert room.collisions == 0 and mission.io.picks_at_bin == 0
+
+
+def test_bin_check_short_by_one_goes_and_gets_it_then_counts_again():
+    room = Room(**ROOM, drift=0.005, seed=3)
+    mem, mission = run_mission(room, 3)
+    # someone takes a bottle out of the bin and puts it on the floor somewhere the robot hasn't looked
+    room.binned.pop()
+    room.bottles["moved"] = np.array([1.8, 1.2])
+    checks = mission.stats["bin_checks"]
+    mission.check_bin()
+    assert len(room.binned) == 3 and mem.bin_camera_count == 3, mission.log[-8:]
+    assert mission.stats["bin_checks"] == checks + 2                         # counted 2, fetched it, counted 3
+    assert any("1 missing" in t for _, t in mission.log)
+    assert mission.io.moves[-1] == ("translate", -mission.s["bin_backup_m"])
+    assert room.collisions == 0 and mission.io.picks_at_bin == 0
+
+
+def test_bin_check_gives_up_when_a_bottle_is_nowhere_to_be_found():
+    room = Room(**ROOM, drift=0.005, seed=3)
+    mem, mission = run_mission(room, 4)                                       # said 4, only 3 are out
+    assert len(room.binned) == 3 and mem.bin_camera_count == 3
+    assert any("no more bottles found" in t for _, t in mission.log)
+    assert mission.io.moves[-1] == ("translate", -mission.s["bin_backup_m"]) and room.collisions == 0

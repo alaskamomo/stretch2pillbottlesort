@@ -1,5 +1,6 @@
 # testers_world.py: robot testers for T6 (range + live view), T11 (bin detection), T12 (drop in the bin),
 # T13 (obstacles), T18 (memory + obstacles), T19a/b (orientation-aware grasp) and T15 (the full demo run).
+# The mission logic runs here; the robot work is done by the skill nodes through their actions (action_io.py).
 # Each one logs to ~/stretch_test_results/<ID>.csv (testing/summarize_results.py) and saves pictures / maps /
 # JSON to ~/pill_tests/. They ask before moving the base unless you pass -p confirm:=false.
 import json
@@ -9,7 +10,6 @@ import time
 
 import rclpy
 
-from . import grasp
 from .geometry import PLANNER_SETTINGS, box_points, box_rotated_to_raw, grasp_center_at_yaw0, rotate_image
 from .mission import MISSION_SETTINGS, Mission
 from .orientation import label_from_class
@@ -18,7 +18,8 @@ from .range_test import (RANGE_SETTINGS, detection_lines, expected_box_px, heigh
                          orientation_guess, spot_distance, spot_height, suggestions, summarize_spot)
 from .testers import _results_logger
 from .world import (WORLD_SETTINGS, WorldMemory, plan_path, report_lines, stand_spot, to_robot)
-from .world_robot import ROBOT_WORLD_SETTINGS, RosIO
+from .action_io import ActionIO
+from .world_robot import ROBOT_WORLD_SETTINGS, RosIO   # RosIO: head + frame helpers for T11 only
 
 OUT = os.path.expanduser("~/pill_tests")
 COMMON = {"trials": 5, "repo_testing_dir": "~/stretch2pillbottlesort/testing"}
@@ -403,7 +404,8 @@ WORLD_EXTRA = dict(ROBOT_WORLD_SETTINGS, **WORLD_SETTINGS, **MISSION_SETTINGS, *
 
 
 def _mission(tm, memory):
-    io = RosIO(tm, tm.p)
+    """The mission in this process, the robot work in the skill nodes (look_server, grasp_server, navigator)."""
+    io = ActionIO(tm, tm.p)
     return io, Mission(io, memory, tm.p, tm.say)
 
 
@@ -640,7 +642,7 @@ def _t19(execute):
         tid = "T19b" if execute else "T19a"
         logger = _results_logger(p["repo_testing_dir"], tid, "Orientation-aware grasp: " +
                                  ("plan, then carry it out" if execute else "plan only (no base/arm motion)"))
-        io = RosIO(tm, p) if execute else None
+        io = ActionIO(tm, p) if execute else None
         tm.stow_for_base()
         for trial in range(1, int(p["trials"]) * len(T19_CONDS) + 1):
             cond = ask_line(f"\nTrial {trial}: condition ({', '.join(T19_CONDS)}; q = quit)",
@@ -686,34 +688,26 @@ def _t19(execute):
 
 
 def _t19_execute(tm, io, st):
+    """T19b: grasp_server picks it (its PickBottle action), lifts 10 cm, holds 5 s, and puts it back."""
+    from pill_bottle_interfaces.action import PickBottle
+
+    from .actions import point
     if not yes("  Carry out the plan (base and arm will move)?", True):
         return "NO_PLAN", {"attempts": 0}
-    p = tm.p
-    for attempt in range(1, 4):
-        plan, st2, why = io.reach_plan(st)
-        if plan is None:
-            return "NO_PLAN", {"attempts": attempt, "why": why}
-        st = st2
-        log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "t19b", "orientation": st.orientation,
-               "attempt": attempt}
-        grasp.approach(tm.c, plan, p, tm.move, tm.say, log)
-        grasp.refine(tm.c, p, tm.move, tm.say, log)
-        outcome = grasp.close_and_check(tm.c, plan, p, tm.move, tm.say, log, tag=f"_t19b_try{attempt}")
-        tm.save_log(log)
-        if outcome in ("held", "slipping"):
-            tm.move("lift it", joint_lift=min(plan.lift + 0.10, p["lift_max"]))
-            time.sleep(5.0)
-            _, effort = tm.c.finger()
-            still = effort is not None and abs(effort) >= p["grip_effort_min"]
-            grasp.place(tm.c, plan, p, tm.move)
-            hit = yes("  Did the robot touch anything?")
-            res = "COLLISION" if hit else ("SUCCESS" if still and outcome == "held" else "DROP")
-            return res, {"attempts": attempt, "grip_effort": round(abs(effort), 2) if effort is not None else None}
-        grasp.release(tm.c, plan, p, tm.move)
-        st = io.reacquire(io.to_odom(st))
-        if st is None:
-            return "NOT_FOUND", {"attempts": attempt}
-    return "MISS", {"attempts": 3}
+    g = PickBottle.Goal()
+    g.use_target, g.target, g.item_id = True, point(io.to_odom(st)), "t19b"
+    g.stop_after, g.place_back, g.read_label, g.attempts, g.hold_test_s = "grasp", True, False, 3, 5.0
+    r = tm.c.action("pick", g, 900.0, feedback=lambda t: tm.say("   " + t))
+    m = {"attempts": r.attempts_used, "why": r.why, "grip_effort": round(r.grip_effort, 2)}
+    if r.status in ("missing",):
+        return "NOT_FOUND", m
+    if r.status in ("out_of_range", "error"):
+        return "NO_PLAN", m
+    if r.status != "picked":
+        return "MISS", m
+    hit = yes("  Did the robot touch anything?")
+    res = "COLLISION" if hit else ("SUCCESS" if r.still_holding and r.outcome == "held" else "DROP")
+    return res, m
 
 
 def t19a_orientation_plan():

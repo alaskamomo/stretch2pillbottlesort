@@ -1,5 +1,5 @@
 # bottle_detector node: runs your YOLO model (detect_bottles.detect_all) on the head camera.
-#   subscribes /camera/color/image_raw
+#   subscribes /camera_throttled/color/image_raw (topics.HEAD_COLOR)
 #   publishes  /pill_bottle/detections   (boxes in RAW image pixels, so they line up with depth)
 #              /pill_bottle/debug_image  (upright image with boxes drawn)
 import time
@@ -11,6 +11,7 @@ from sensor_msgs.msg import Image
 
 from pill_bottle_interfaces.msg import Detection, Detections
 
+from . import topics
 from .common import DEFAULT_LEGACY_DIR, image_to_numpy, load_legacy, load_model, numpy_to_image
 from .geometry import box_rotated_to_raw, rotate_image
 
@@ -19,7 +20,7 @@ class BottleDetectorNode(Node):
     def __init__(self):
         super().__init__("bottle_detector")
         self.declare_parameter("legacy_dir", DEFAULT_LEGACY_DIR)
-        self.declare_parameter("image_topic", "/camera/color/image_raw")
+        self.declare_parameter("image_topic", topics.HEAD_COLOR)
         self.declare_parameter("rotate", "cw")          # same as ROTATE in full_run.py
         self.declare_parameter("conf", 0.25)            # low on purpose; the localizer and verifier set their own bars
         self.declare_parameter("rate_hz", 2.0)
@@ -31,7 +32,7 @@ class BottleDetectorNode(Node):
         self.conf = self.get_parameter("conf").value
         self.save_debug = self.get_parameter("save_debug").value
         self.latest = None
-        self.create_subscription(Image, self.get_parameter("image_topic").value, self.on_image, 1)
+        self.create_subscription(Image, self.get_parameter("image_topic").value, self.on_image, topics.image_qos())
         self.pub = self.create_publisher(Detections, "/pill_bottle/detections", 1)
         self.dbg = self.create_publisher(Image, "/pill_bottle/debug_image", 1)
         self.create_timer(1.0 / self.get_parameter("rate_hz").value, self.tick)

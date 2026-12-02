@@ -12,6 +12,10 @@
 #   drop(bin_item)         -> True if the bottle was let go over the bin
 #   count_in_bin(bin_item) -> bottles the head camera sees in the bin, or None
 #
+# On the robot the io is action_io.ActionIO: look/pick/drop/count are actions on look_server and grasp_server, and
+# when the io has drive_to / move_base / back_up the driving is handed to the navigator node (its DriveTo and
+# MoveBase actions run this same drive_to logic there, next to the lidar).
+#
 # End of the run (demo bin check): drive as close as it can to the bin and count the bottles in it with the head
 # camera. All of them there -> back up a little and stop. Fewer -> look around for the missing one(s), bring each
 # to the bin, and check again (max_bin_checks times). Bottles seen INSIDE the bin are never picked up again.
@@ -79,6 +83,14 @@ class Mission:
     # ---------- driving ----------
     def drive_to(self, xy, stand=True, what="target", stand_off=None):
         """Drive near xy (stand_off_m away when stand, or stand_off) around obstacles. Returns (ok, why)."""
+        if hasattr(self.io, "drive_to"):                     # the navigator node does it (action_io.ActionIO)
+            ok, why, stats, found = self.io.drive_to(xy, stand, what, stand_off, self.mem.obstacles())
+            for k in self.stats:
+                self.stats[k] += stats.get(k, 0)
+            if stats.get("detours"):
+                self.note(f"  detour around obstacles on the way to the {what}")
+            self.mem.add_obstacles(found)
+            return ok, why
         s_spot = self.s if stand_off is None else dict(self.s, stand_off_m=stand_off)
         for _ in range(self.s["max_replans"]):
             pose = self.io.pose()
@@ -101,6 +113,17 @@ class Mission:
         return False, "too many replans"
 
     def _execute(self, moves):
+        if hasattr(self.io, "move_base"):                    # the navigator node checks the lidar and moves
+            for kind, amount in moves:
+                ok, why = self.io.move_base(kind, amount)
+                if not ok:
+                    self.stats["stopped_by_lidar"] += 1
+                    self.note(f"  {why}; stopping to replan")
+                    self.mem.add_obstacles(self.io.scan_circles())
+                    return False
+                if kind == "translate":
+                    self.stats["drives"] += 1
+            return True
         for kind, amount in moves:
             if kind == "translate":
                 hit = corridor_blocked(self.io.scan_robot(), amount, self.s)
@@ -240,6 +263,10 @@ class Mission:
     def back_up(self):
         d = self.s["bin_backup_m"]
         if d <= 0:
+            return
+        if hasattr(self.io, "move_base"):
+            ok, why = self.io.move_base("translate", -d)
+            self.note(f"Backed up {d:.2f} m. Stopped." if ok else f"  {why}; not backing up")
             return
         hit = rear_blocked(self.io.scan_robot(), d, self.s)
         if hit is not None:

@@ -1,0 +1,7 @@
+# look_server: look into the (clear) bin and count the bottles inside it.
+geometry_msgs/Point bin          # odom
+float32 rim_z
+---
+int32 count                      # -1 = the bin wasn't seen
+---
+string step

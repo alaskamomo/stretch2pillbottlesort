@@ -2,7 +2,8 @@
 
 ```
 testing/                         logging + summary + manual tester + bottle watcher (plain Python)
-Tickets: see the GitHub Issues tab
+docs/github_tickets.txt          older tickets (T0, T1a, T1b, T2, T3a-T3d, T4)
+docs/tickets/                    current tickets, short format: T3, T6-T13, T15-T19 (paste into GitHub issues)
 training/                        Colab notebook for the orientation model (T17)
 ros2_ws/src/bottle_tracking/     ROS 2 package
   bottle_tracking/
@@ -19,7 +20,7 @@ ros2_ws/src/bottle_tracking/     ROS 2 package
   launch/bottle_tracking.launch.py
 ```
 
-## One-time setup on the robot
+## One-time setup (robot and laptop)
 
 ```bash
 pip3 install ultralytics "numpy<2"
@@ -30,7 +31,7 @@ The second command finds your trained model (`best.pt`). Put its full path in `c
 
 ```bash
 cd ~/ament_ws
-colcon build --packages-select bottle_tracking --symlink-install
+colcon build --packages-select pill_bottle_interfaces pill_bottle_nodes bottle_tracking --symlink-install
 source install/setup.bash
 ```
 
@@ -38,16 +39,24 @@ Rebuild after pulling this update, because it adds new programs.
 
 ## Every session
 
-Open 4 terminals and run `source ~/ament_ws/install/setup.bash` in each:
+The camera driver stays on the robot. Prof. Martinson's `rgbd_synchronizer` republishes it, throttled, on
+`/camera_throttled/...`, and YOLO runs on the **laptop**. Laptop setup: see `ros2_ws/README.md`, "One-time setup".
+Charger: robot on = **square** mode, robot off = **circle**.
+
+Robot (ssh):
 
 ```bash
-ros2 launch stretch_core stretch_driver.launch.py broadcast_odom_tf:=True mode:=navigation
-ros2 launch stretch_core d435i_high_resolution.launch.py
-ros2 launch bottle_tracking bottle_tracking.launch.py model_path:=/home/hello-robot/PATH/TO/best.pt
+ros2 launch pill_bottle_nodes robot.launch.py mode:=navigation skills:=false
+```
+
+Laptop, a terminal each, `source ~/ament_ws/install/setup.bash` in each:
+
+```bash
+ros2 launch bottle_tracking bottle_tracking.launch.py model_path:=~/pill_bottle_robot/final_pill_bottle.pt
 python3 ~/stretch2pillbottlesort/testing/watch_bottle.py
 ```
 
-Then, in a 5th terminal:
+Then, in another laptop terminal:
 
 ```bash
 cd ~/stretch2pillbottlesort
@@ -60,7 +69,7 @@ P=$(ros2 pkg prefix bottle_tracking)/share/bottle_tracking/config/params.yaml
 ros2 run rqt_image_view rqt_image_view /pill_bottle/debug_image
 ```
 
-Use `ssh -Y` and XQuartz to see the window. The image should be **upright**, with a green box on the bottle (red means no depth there).
+Run it on the laptop (no `ssh -Y` needed now). The image should be **upright**, with a green box on the bottle (red means no depth there).
 
 If the image is sideways, change `rotate_image` in params.yaml: `cw`, `ccw` or `none`. Use whichever matches how your training images looked. Restart the launch after changing it.
 

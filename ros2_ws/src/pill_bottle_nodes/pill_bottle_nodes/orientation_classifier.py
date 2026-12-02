@@ -1,5 +1,5 @@
 # orientation_classifier node (T17): your YOLOv8 CLASSIFICATION model says whether the bottle is upright or lying.
-#   subscribes /camera/color/image_raw, /pill_bottle/detections
+#   subscribes /camera_throttled/color/image_raw, /pill_bottle/detections
 #   publishes  /pill_bottle/orientation_vision  (std_msgs/String, JSON: label, class, conf, box, stamp for the
 #              best bottle, as before; plus "bottles": every bottle in view with its own label/conf/box/in_bin,
 #              and "bin_seen". A bottle is in_bin when its box center is inside the bin's box (the bin is clear).
@@ -19,6 +19,7 @@ from std_msgs.msg import String
 
 from pill_bottle_interfaces.msg import Detections
 
+from . import topics
 from .common import image_to_numpy
 from .geometry import rotate_image
 from .orientation import center_in, label_from_class
@@ -46,7 +47,7 @@ class OrientationClassifierNode(Node):
         self.max_boxes = p("max_boxes", 6).value              # classify at most this many bottles per frame
         self.bin_class = p("bin_class", "bin").value
         rate = p("rate_hz", 2.0).value
-        image_topic = p("image_topic", "/camera/color/image_raw").value
+        image_topic = p("image_topic", topics.HEAD_COLOR).value
         if not os.path.isfile(self.model_path):
             raise SystemExit(f"orientation_classifier: model not found: {self.model_path}  (-p model_path:=...)")
         try:
@@ -61,7 +62,7 @@ class OrientationClassifierNode(Node):
         if None in mapped.values():
             self.get_logger().warn(f"Some classes don't map to upright/lying/tilted and will be ignored: {mapped}")
         self.image, self.dets = None, None
-        self.create_subscription(Image, image_topic, lambda m: setattr(self, "image", m), 1)
+        self.create_subscription(Image, image_topic, lambda m: setattr(self, "image", m), topics.image_qos())
         self.create_subscription(Detections, "/pill_bottle/detections", lambda m: setattr(self, "dets", m), 1)
         self.pub = self.create_publisher(String, "/pill_bottle/orientation_vision", 1)
         self.create_timer(1.0 / rate, self.tick)

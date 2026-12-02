@@ -36,7 +36,7 @@
     tracking_lead_s: 0.4                  # aim ahead of the turn by this much time (fixes lag)
 
     # ---- YOLO detector (head camera) ----
-    model_path: "/home/hello-robot/pill_bottle_robot/final_pill_bottle.pt"
+    model_path: "~/pill_bottle_robot/final_pill_bottle.pt"
     class_name: pill_bottle
     conf_threshold: 0.5                   # T6 (test_range) prints what to set this to for far bottles
     report_conf: 0.10                     # boxes down to this are still reported (yellow, T2 'possible')
@@ -47,9 +47,10 @@
     depth_offset_m: 0.02                  # bottle front surface -> center
     max_detect_depth_m: 4.0               # ignore look-alikes farther than this from the camera
     publish_debug_image: true
-    color_topic: /camera/color/image_raw
-    depth_topic: /camera/aligned_depth_to_color/image_raw
-    camera_info_topic: /camera/color/camera_info
+    # the throttled head camera from the robot's rgbd_synchronizer (see pill_bottle_nodes/topics.py)
+    color_topic: /camera_throttled/color/image_raw
+    depth_topic: /camera_throttled/aligned_depth_to_color/image_raw
+    camera_info_topic: /camera_throttled/color/camera_info
 
     # ---- arm + gripper (run: ros2 run bottle_tracking calibrate_arm --ros-args -p write:=true) ----
     grasp_frame: link_grasp_center

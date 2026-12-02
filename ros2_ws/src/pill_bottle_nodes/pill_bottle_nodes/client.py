@@ -12,9 +12,10 @@ from sensor_msgs.msg import CameraInfo, Image, JointState, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
-from pill_bottle_interfaces.msg import BottleState, Detections, GripperView
+from pill_bottle_interfaces.msg import BottleState, Detections, GripperView, Obstacles
 from pill_bottle_interfaces.srv import MoveJoints, PlanGrasp
 
+from . import topics
 from .common import frame_position, image_to_numpy, lookup_matrix, update_joints, wait_future
 
 
@@ -28,28 +29,55 @@ class PillClient(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_subscription(JointState, "/joint_states", self._on_joints, 10)
-        for key, typ, topic in (("state", BottleState, "/pill_bottle/state"),
-                                ("detections", Detections, "/pill_bottle/detections"),
-                                ("gripper_view", GripperView, "/pill_bottle/gripper_view"),
-                                ("claw_image", Image, "/gripper_camera/image_raw"),
-                                ("head_debug", Image, "/pill_bottle/debug_image"),
-                                ("head_color", Image, "/camera/color/image_raw"),
-                                ("orientation_vision", String, "/pill_bottle/orientation_vision"),
-                                ("depth", Image, "/camera/aligned_depth_to_color/image_raw"),
-                                ("camera_info", CameraInfo, "/camera/color/camera_info"),
-                                ("scan", LaserScan, "/scan")):
+        # light topics: subscribed now. Image topics: only when this program first asks for one (_ensure), so the
+        # skill nodes and testers don't each pull every camera stream over the network.
+        self._topics = {"state": (BottleState, "/pill_bottle/state"),
+                        "detections": (Detections, "/pill_bottle/detections"),
+                        "gripper_view": (GripperView, "/pill_bottle/gripper_view"),
+                        "orientation_vision": (String, "/pill_bottle/orientation_vision"),
+                        "camera_info": (CameraInfo, topics.HEAD_INFO),
+                        "scan": (LaserScan, "/scan"),
+                        "obstacles": (Obstacles, "/pill_bottle/obstacles"),
+                        "claw_image": (Image, topics.CLAW_IMAGE),
+                        "head_debug": (Image, "/pill_bottle/debug_image"),
+                        "head_color": (Image, topics.HEAD_COLOR),
+                        "depth": (Image, topics.HEAD_DEPTH)}
+        self._lazy = {"claw_image", "head_debug", "head_color", "depth"}
+        self._subscribed = set()
+        self._sub_lock = threading.Lock()
+        for key in self._topics:
             self._events[key] = threading.Condition()
-            # best effort works with both kinds of publisher (the lidar and camera drivers may use either)
-            qos = qos_profile_sensor_data if key in ("depth", "scan") else 1
-            self.create_subscription(typ, topic, lambda m, k=key: self._store(k, m), qos)
+            if key not in self._lazy:
+                self._subscribe(key)
         self.move_cli = self.create_client(MoveJoints, "/pill_bottle/move_joints")
         self.plan_cli = self.create_client(PlanGrasp, "/pill_bottle/plan_grasp")
-        self._executor = MultiThreadedExecutor(num_threads=2)
+        self._actions = {}
+        # 4 threads: an action server can block in a long goal while topics, service replies and cancel requests
+        # are still handled
+        self._executor = MultiThreadedExecutor(num_threads=4)
         self._executor.add_node(self)
         self._thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._thread.start()
 
     # ---- topics ----
+    def _subscribe(self, key):
+        typ, topic = self._topics[key]
+        # best effort for sensors: connects whether the driver publishes reliable or best effort
+        qos = topics.image_qos() if typ in (Image, CameraInfo) else (qos_profile_sensor_data if key == "scan" else 1)
+        self.create_subscription(typ, topic, lambda m, k=key: self._store(k, m), qos)
+        self._subscribed.add(key)
+
+    def _ensure(self, key, wait_s=2.0):
+        """Subscribe to an image topic the first time it's needed, and give the first frame a moment to arrive."""
+        with self._sub_lock:
+            if key in self._subscribed:
+                return
+            self._subscribe(key)
+        end = time.time() + wait_s
+        with self._events[key]:
+            while key not in self._latest and time.time() < end:
+                self._events[key].wait(end - time.time())
+
     def _on_joints(self, msg):
         update_joints(self.joints, self.efforts, msg)
 
@@ -61,6 +89,7 @@ class PillClient(Node):
     def wait_for(self, key, timeout_s=5.0, newer_than=None):
         """Latest message on a topic ('state', 'detections', 'gripper_view', 'head_color', ...) received after
         `newer_than`."""
+        self._ensure(key, 0.0)
         newer_than = time.time() if newer_than is None else newer_than
         end = time.time() + timeout_s
         with self._events[key]:
@@ -106,8 +135,42 @@ class PillClient(Node):
         req.bottle = state
         return wait_future(self.plan_cli.call_async(req), 10.0)
 
+    # ---- actions (the skill servers: look_server, grasp_server, navigator) ----
+    def action(self, name, goal, timeout_s=600.0, feedback=None, raise_on_abort=False):
+        """Send a goal to /pill_bottle/<name> and wait for the result. feedback(text) gets each step.
+        Returns the result message, or raises RuntimeError if the server isn't running / refuses / times out
+        (or, with raise_on_abort, if the server hit an error doing it)."""
+        from rclpy.action import ActionClient
+        from . import actions
+        typ = actions.TYPES[name]
+        if name not in self._actions:
+            self._actions[name] = ActionClient(self, typ, f"/pill_bottle/{name}")
+        cli = self._actions[name]
+        if not cli.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError(f"/pill_bottle/{name} isn't running ({actions.WHERE[name]})")
+        cb = (lambda m: feedback(m.feedback.step)) if feedback else None
+        handle = wait_future(cli.send_goal_async(goal, feedback_callback=cb), 10.0)
+        if handle is None or not handle.accepted:
+            raise RuntimeError(f"/pill_bottle/{name} refused the goal")
+        self._active = handle
+        try:
+            res = wait_future(handle.get_result_async(), timeout_s)
+        except KeyboardInterrupt:
+            handle.cancel_goal_async()
+            raise
+        finally:
+            self._active = None
+        if res is None:
+            handle.cancel_goal_async()
+            raise RuntimeError(f"/pill_bottle/{name} took more than {timeout_s:.0f} s; canceled it")
+        if raise_on_abort and res.status == 6:          # action_msgs/GoalStatus.STATUS_ABORTED
+            r = res.result
+            raise RuntimeError(f"/pill_bottle/{name} failed: {getattr(r, 'message', '') or getattr(r, 'why', '')}")
+        return res.result
+
     def latest(self, key):
         """Newest message on a topic, however old, or None."""
+        self._ensure(key)
         got = self._latest.get(key)
         return got[1] if got else None
 

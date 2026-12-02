@@ -1,12 +1,17 @@
-# task_manager: the full run (what full_run.py did), built on the other nodes.
-#   search -> plan (turn/drive the base if needed) -> approach -> refine with claw camera -> grasp + grip test
-#   -> hold up to the head camera and verify -> read the label (T16) -> place -> retry on a miss (4 tries max)
+# task_manager.py
 #
-#   ros2 run pill_bottle_nodes task_manager                                  # asks once, then runs
-#   ros2 run pill_bottle_nodes task_manager --ros-args -p dry_run:=true      # find + plan only, no motion
-#   ros2 run pill_bottle_nodes task_manager --ros-args -p stop_after:=grasp  # stop (and put it back) after grasping
-#   ros2 run pill_bottle_nodes test_task                                     # same as dry_run:=true
-#   ... -p read_label:=false                                                 # skip the label step
+# 1) TaskManager: the robot TOOLKIT the skill nodes are built on (moves through motion_node with dry_run/confirm,
+#    stow, hold-up-and-verify at the head camera, label reading, the grasp log). look_server, grasp_server and
+#    navigator each create one (skill_base.py). The testers use it for simple direct moves too.
+#
+# 2) The `task_manager` / `test_task` programs: ONE bottle, start to finish, as an action CLIENT of the skill nodes:
+#      look around (look_server /pill_bottle/look, turning the base with navigator /pill_bottle/move_base)
+#      -> pick it up, verify, read the label, put it back (grasp_server /pill_bottle/pick)
+#    ros2 run pill_bottle_nodes task_manager                                  # asks once, then runs
+#    ros2 run pill_bottle_nodes task_manager --ros-args -p dry_run:=true      # find + plan only (only the head moves)
+#    ros2 run pill_bottle_nodes task_manager --ros-args -p stop_after:=grasp  # grab, then put it back
+#    ros2 run pill_bottle_nodes test_task                                     # same as dry_run:=true
+#    ... -p read_label:=false                                                 # skip the label step
 import json
 import math
 import os
@@ -38,6 +43,8 @@ SETTINGS = {
     "hold_arm": 0.10,
     "wrist_stow": 3.0,
     "rotate": "cw",                     # head image rotation, same as bottle_detector's
+    "label_reader": "service",          # service = label_reader node on the laptop (Gemini needs its internet);
+                                        # local = read in this process (EasyOCR only on the robot: no internet)
 }
 SETTINGS.update(grasp.GRASP_SETTINGS)
 SETTINGS.update(lr.LABEL_SETTINGS)
@@ -89,31 +96,6 @@ class TaskManager:
                 self.move("turn to search", rotate_mobile_base=p["base_search_turn"])
         return None
 
-    def get_reach_plan(self, state):
-        for _ in range(self.p["max_base_moves"] + 1):
-            plan = self.c.plan(state)
-            if plan is None:
-                raise RuntimeError("grasp_planner isn't running")
-            self.say(f"Plan [{plan.next_step}]: {plan.message}")
-            if not plan.success:
-                return None
-            if plan.next_step == "reach":
-                return plan
-            if self.p["dry_run"]:
-                self.say("   (dry run) stopping here; a real run would move the base and look again.")
-                return None
-            self.stow_for_base()
-            if plan.next_step == "rotate_base":
-                self.move("turn the base", rotate_mobile_base=plan.base_rotate)
-            else:
-                self.move("drive the base", translate_mobile_base=plan.base_translate)
-            state = self.find()
-            if state is None:
-                self.say("Lost the bottle after moving the base.")
-                return None
-        self.say("Too many base moves; giving up.")
-        return None
-
     def hold_up(self):
         """The verify pose: bottle raised and brought in, head looking at the claw."""
         p = self.p
@@ -140,7 +122,13 @@ class TaskManager:
         p = self.p
         if p["dry_run"]:
             return {"status": "skipped"}
-        reader = lr.build_reader(p, self.say)
+        if p["label_reader"] == "service":
+            from .label_reader import RemoteReader
+            if getattr(self, "_remote_reader", None) is None:
+                self._remote_reader = RemoteReader(self.c)
+            reader = self._remote_reader
+        else:
+            reader = lr.build_reader(p, self.say)
         steps = LabelSteps(self.c, p, self.move, self.say, reader, rotate=p["rotate"])
         regrasp = make_regrasp(self.c, current, orientation, p, self.move, self.say, self.hold_up, steps, log)
         t0 = time.time()
@@ -160,80 +148,79 @@ class TaskManager:
         with open(os.path.join(grasp.OUT, "grasp_log.jsonl"), "a") as f:
             f.write(json.dumps(log) + "\n")
 
-    # ---------- the run ----------
+
+class TaskRunner:
+    """One bottle through the skill nodes' actions (look_server, grasp_server, navigator)."""
+
+    def __init__(self, overrides=None, name="task_manager"):
+        from .action_io import ActionIO
+        self.tm = TaskManager(overrides, name)
+        self.c, self.p = self.tm.c, self.tm.p
+        self.io = ActionIO(self.tm, self.p)
+
+    def say(self, text):
+        print(text, flush=True)
+
+    def find(self):
+        """Head sweep (look_server); turn the base between sweeps (navigator). Most confident bottle, or None."""
+        p = self.p
+        for turn in range(p["max_base_turns"]):
+            for pan in p["search_pans"]:
+                seen = [x for x in self.io.look(pan) if x[0] == "bottle"]
+                if seen:
+                    kind, odom, extra = max(seen, key=lambda x: x[2].get("confidence", 0.0))
+                    self.say(f"Found it at odom ({odom[0]:+.2f}, {odom[1]:+.2f}, {odom[2]:+.2f}) m, "
+                             f"{extra.get('orientation', '?')}, confidence {extra.get('confidence', 0):.2f}")
+                    return odom, extra
+            if p["dry_run"] or turn == p["max_base_turns"] - 1:
+                break
+            self.say(f"Not in view; turning the base {math.degrees(p['base_search_turn']):.0f} deg.")
+            try:
+                self.io.rotate(p["base_search_turn"])
+            except RuntimeError as e:
+                self.say(f"Can't turn the base ({e}); base moves may be paused. Stopping the search.")
+                break
+        return None
+
     def run(self):
+        from pill_bottle_interfaces.action import PickBottle
+
+        from .actions import point
         p = self.p
         if not self.c.wait_joints():
-            self.say("No /joint_states. Start the Stretch driver first.")
+            self.say("No /joint_states. Start robot.launch.py first.")
             return
         if not p["dry_run"] and not p["yes"] and not p["confirm"]:
             if not ask("FULL RUN: the arm AND base will move. Clear the area, hand on the runstop. Start?"):
                 return
-        self.stow_for_base()
-        attempt = 0
-        while attempt < p["max_attempts"]:
-            self.say(f"\n===== Attempt {attempt + 1} of {p['max_attempts']} =====")
-            state = self.find()
-            if state is None:
-                self.say("No pill bottle found.")
-                return
-            if p["stop_after"] == "find":
-                return
-            plan = self.get_reach_plan(state)
-            if plan is None:
-                return
-            if p["dry_run"] or p["stop_after"] == "plan":
-                self.say(f"Plan: lift {plan.lift:.3f} (travel {plan.lift_clear:.3f}), arm {plan.arm_pregrasp:.3f}"
-                         f" -> {plan.arm_grasp:.3f}, base {plan.base_translate:+.3f} m. Nothing else moved.")
-                return
-            log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "task_manager", "attempt": attempt + 1,
-                   "orientation": state.orientation, "bottle": [round(state.position.x, 3),
-                   round(state.position.y, 3), round(state.position.z, 3)],
-                   "settings": {k: p[k] for k in grasp.GRASP_SETTINGS}}
-            grasp.approach(self.c, plan, p, self.move, self.say, log)
-            grasp.refine(self.c, p, self.move, self.say, log)
-            outcome = grasp.close_and_check(self.c, plan, p, self.move, self.say, log, tag=f"_try{attempt + 1}")
-            log["outcome"] = outcome
-            attempt += 1
-            if outcome in ("missed", "dropped"):
-                self.save_log(log)
-                grasp.release(self.c, plan, p, self.move)
-                continue
-            if p["stop_after"] == "grasp":
-                self.save_log(log)
-                grasp.place(self.c, plan, p, self.move)
-                self.stow_for_base()
-                self.say("Stopped after the grasp (stop_after:=grasp); put it back.")
-                return
-            ok = self.verify()
-            log["verified"] = ok
-            self.say("Verified: it's the pill bottle." if ok else "Holding something, but YOLO couldn't confirm it.")
-            if p["stop_after"] == "verify":
-                self.save_log(log)
-                self.say("Stopped after verifying (stop_after:=verify). The bottle is still in the claw.")
-                return
-            current = {"plan": plan}
-            if p["read_label"]:
-                label = self.read_label(current, state.orientation, log)
-                log["label"] = {k: label.get(k) for k in ("status", "fields", "views", "lift_adjusted", "regrasps",
-                                                          "sources", "time_s", "errors")}
-                if label["status"] == "regrasp_failed":
-                    self.save_log(log)
-                    self.stow_for_base()
-                    self.say("Lost the bottle during the regrasp; it's on the table.")
-                    return
-                # TODO(bin ticket): unreadable -> the "needs review" spot; read -> the bin. Until the bin
-                # navigation exists, it goes back where it was either way.
-            self.save_log(log)
-            grasp.place(self.c, current["plan"], p, self.move)
-            self.stow_for_base()
-            self.say("Done." if ok else "Done (unverified).")
+        found = self.find()
+        if found is None:
+            self.say("No pill bottle found.")
             return
-        self.say(f"Gave up after {p['max_attempts']} attempts.")
+        if p["stop_after"] == "find":
+            return
+        stop = "plan" if p["dry_run"] else p["stop_after"]
+        g = PickBottle.Goal()
+        g.use_target, g.target, g.item_id = True, point(found[0]), "bottle"
+        g.stop_after, g.read_label = stop, bool(p["read_label"]) and not p["dry_run"]
+        g.place_back = stop != "verify"
+        g.attempts = int(p["max_attempts"])
+        if p["confirm"] and not ask(f"Next: pick it up (stop_after '{stop}')?"):
+            return
+        r = self.c.action("pick", g, 900.0, feedback=lambda t: self.say("   " + t))
+        self.say(f"\nRESULT: {r.status.upper()} {r.why}  (last grab: {r.outcome or '-'}, {r.attempts_used} "
+                 f"attempt(s), verified: {r.verified})")
+        if r.label_json:
+            lab = json.loads(r.label_json)
+            f = lab.get("fields") or {}
+            self.say(f"Label {lab.get('status')}: {f.get('drug_name')} {f.get('strength')}" if f else
+                     f"Label {lab.get('status')}")
+        if stop == "verify" and r.status == "picked":
+            self.say("Stopped after verifying (stop_after:=verify). The bottle is still in the claw.")
 
 
 def _main(overrides=None, name="task_manager"):
-    tm = TaskManager(overrides, name)
+    tm = TaskRunner(overrides, name)
     try:
         tm.run()
     except RuntimeError as e:

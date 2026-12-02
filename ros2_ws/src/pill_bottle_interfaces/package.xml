@@ -3,7 +3,7 @@
 <package format="3">
   <name>pill_bottle_interfaces</name>
   <version>0.1.0</version>
-  <description>Messages and services for the Stretch 2 pill bottle pick-and-verify nodes.</description>
+  <description>Messages, services and actions for the Stretch 2 pill bottle pick-and-verify nodes.</description>
   <maintainer email="laughton257@gmail.com">Lauren Aughton</maintainer>
   <license>MIT</license>
 
@@ -12,6 +12,8 @@
 
   <depend>std_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>action_msgs</depend>
 
   <exec_depend>rosidl_default_runtime</exec_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>

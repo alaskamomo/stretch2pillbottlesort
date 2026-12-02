@@ -1,5 +1,5 @@
 # gripper_vision node: finds the bottle in the claw camera (wraps gripper_cam.analyze).
-#   subscribes /gripper_camera/image_raw
+#   subscribes /gripper_camera/image_raw (topics.CLAW_IMAGE)
 #   publishes  /pill_bottle/gripper_view        (GripperView)
 #              /pill_bottle/gripper_debug_image (what gripper_cam.save_debug draws, if available)
 import os
@@ -12,6 +12,7 @@ from sensor_msgs.msg import Image
 
 from pill_bottle_interfaces.msg import GripperView
 
+from . import topics
 from .common import DEFAULT_LEGACY_DIR, image_to_numpy, load_legacy, load_model, numpy_to_image
 
 
@@ -20,13 +21,14 @@ class GripperVisionNode(Node):
         super().__init__("gripper_vision")
         self.declare_parameter("legacy_dir", DEFAULT_LEGACY_DIR)
         self.declare_parameter("rate_hz", 2.0)
+        self.declare_parameter("image_topic", topics.CLAW_IMAGE)
         legacy_dir = self.get_parameter("legacy_dir").value
         self.gc = load_legacy("gripper_cam", legacy_dir)
         db = load_legacy("detect_bottles", legacy_dir)
         self.model = load_model(db, legacy_dir)
         self.latest = None
         self.debug_path = os.path.join(tempfile.gettempdir(), "gripper_view.jpg")
-        self.create_subscription(Image, "/gripper_camera/image_raw", self.on_image, 1)
+        self.create_subscription(Image, self.get_parameter("image_topic").value, self.on_image, topics.image_qos())
         self.pub = self.create_publisher(GripperView, "/pill_bottle/gripper_view", 1)
         self.dbg = self.create_publisher(Image, "/pill_bottle/gripper_debug_image", 1)
         self.create_timer(1.0 / self.get_parameter("rate_hz").value, self.tick)

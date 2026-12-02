@@ -1,0 +1,4 @@
+# label_reader (laptop): read one prepared label picture with Gemini, EasyOCR as the fallback.
+sensor_msgs/Image image          # bgr8, already cropped/unwrapped by label_steps
+---
+string result_json               # label_reading.normalize_read() dict as JSON (fields, source, errors)

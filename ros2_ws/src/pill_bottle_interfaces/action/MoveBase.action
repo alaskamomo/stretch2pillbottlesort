@@ -1,0 +1,10 @@
+# navigator: one base move with the arm stowed. Drives check the lidar strip first (ahead, or behind when backing up).
+string kind                      # rotate | translate
+float64 amount                   # rad | m
+bool check_lidar
+---
+bool success
+string why
+float32 blocked_at               # m to the thing in the way, -1 = nothing
+---
+string step

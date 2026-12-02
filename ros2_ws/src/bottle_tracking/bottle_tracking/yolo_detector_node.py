@@ -122,9 +122,9 @@ class YoloDetector(Node):
         self.in_bin_range = (p("in_bin_depth_min_m", -0.10).value, p("in_bin_depth_max_m", 0.60).value)
         self.size_warned = False
         self.publish_debug = p("publish_debug_image", True).value
-        color_topic = p("color_topic", "/camera/color/image_raw").value
-        depth_topic = p("depth_topic", "/camera/aligned_depth_to_color/image_raw").value
-        info_topic = p("camera_info_topic", "/camera/color/camera_info").value
+        color_topic = p("color_topic", "/camera_throttled/color/image_raw").value
+        depth_topic = p("depth_topic", "/camera_throttled/aligned_depth_to_color/image_raw").value
+        info_topic = p("camera_info_topic", "/camera_throttled/color/camera_info").value
 
         if not self.model_path:
             raise SystemExit("yolo_detector: set model_path in params.yaml or launch with model_path:=/path/to/best.pt")

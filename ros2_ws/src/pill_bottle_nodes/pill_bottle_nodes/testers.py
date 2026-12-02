@@ -11,6 +11,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
 
+from . import topics
 from .client import ask, start
 from .common import depth_to_meters, image_to_numpy
 from .geometry import rotate_image
@@ -34,14 +35,15 @@ class _CamProbe(Node):
     def __init__(self):
         super().__init__("test_cameras")
         self.declare_parameter("rotate", "cw")
-        self.topics = {"head color": ("/camera/color/image_raw", Image),
-                       "head depth": ("/camera/aligned_depth_to_color/image_raw", Image),
-                       "head info": ("/camera/color/camera_info", CameraInfo),
-                       "claw camera": ("/gripper_camera/image_raw", Image)}
+        # the throttled head topics and the claw camera, as the perception nodes on the laptop receive them
+        self.topics = {"head color": (topics.HEAD_COLOR, Image),
+                       "head depth": (topics.HEAD_DEPTH, Image),
+                       "head info": (topics.HEAD_INFO, CameraInfo),
+                       "claw camera": (topics.CLAW_IMAGE, Image)}
         self.count = {k: 0 for k in self.topics}
         self.last = {}
         for k, (topic, typ) in self.topics.items():
-            self.create_subscription(typ, topic, lambda m, k=k: self._got(k, m), 5)
+            self.create_subscription(typ, topic, lambda m, k=k: self._got(k, m), topics.image_qos())
 
     def _got(self, k, m):
         self.count[k] += 1
@@ -57,7 +59,9 @@ def test_cameras():
     while time.time() < end:
         rclpy.spin_once(n, timeout_sec=0.1)
     rates = {k: c / secs for k, c in n.count.items()}
-    need = {"head color": 10, "head depth": 10, "head info": 10, "claw camera": 2}   # gripper_vision runs at 2 Hz
+    # rgbd_synchronizer sends a few matched head sets a second and gripper_camera 3 claw images; the detector
+    # and gripper_vision use 2 a second. Run this on the laptop to check what actually arrives over Wi-Fi.
+    need = {"head color": 1.5, "head depth": 1.5, "head info": 1.5, "claw camera": 1.5}
     allok = True
     for k, hz in rates.items():
         allok &= _verdict(hz >= need[k], f"{k:12s} {hz:5.1f} Hz on {n.topics[k][0]} (want >= {need[k]})")
@@ -395,31 +399,17 @@ def test_gripper():
 # ---------------- the grasp (the gripper problem) ----------------
 
 def test_grasp():
-    """Run ONLY the grasp on a real bottle: approach, claw-camera refine, close, grip test, then put it back.
+    """Component test of grasp_server: grab the bottle in view ONCE (no retries), test the grip, put it back.
 
-    Run with stage:=full. Asks before every move unless -p yes:=true.
-    Each run adds a line to ~/pill_tests/grasp_log.jsonl and saves the claw image from just before closing,
-    so you can compare settings, e.g. -p gripper_squeeze:=-0.03, or change how deep the claw goes while it runs:
+    Needs robot.launch.py (grasp_server, grasp_planner, motion_node) and laptop.launch.py stage:=grasp.
+    Grasp settings are grasp_server's parameters, so change one between runs without restarting anything:
+        ros2 param set /grasp_server gripper_squeeze -0.03
         ros2 param set /grasp_planner grasp_depth 0.06
+    grasp_server adds a line per run to ~/pill_tests/grasp_log.jsonl (on the robot) and saves the claw image.
     """
-    import json
-
-    from . import grasp
+    from pill_bottle_interfaces.action import PickBottle
     c = start("test_grasp")
-    for k, v in grasp.GRASP_SETTINGS.items():
-        c.declare_parameter(k, v)
     c.declare_parameter("yes", False)
-    s = {k: c.get_parameter(k).value for k in grasp.GRASP_SETTINGS}
-    yes = c.get_parameter("yes").value
-
-    def move(label, **joints):
-        if not yes and not ask(f"Next: {label} {joints}?"):
-            raise RuntimeError("stopped at your request")
-        ok, msg = c.move(**joints)
-        print(f"   {'ok' if ok else 'FAILED'}: {msg}")
-        if not ok:
-            raise RuntimeError(msg)
-
     try:
         st = c.wait_for("state", 8.0)
         plan = c.plan(st) if st else None
@@ -429,22 +419,15 @@ def test_grasp():
             return
         print(f"Bottle: {st.orientation}, x {st.position.x:+.3f} y {st.position.y:+.3f} z {st.position.z:+.3f}, "
               f"surface {st.surface_z:+.3f}")
-        print(f"Settings: {s}")
-        log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "test_grasp", "orientation": st.orientation,
-               "bottle": [round(st.position.x, 3), round(st.position.y, 3), round(st.position.z, 3)], "settings": s}
-        grasp.approach(c, plan, s, move, print, log)
-        grasp.refine(c, s, move, print, log)
-        outcome = grasp.close_and_check(c, plan, s, move, print, log)
-        log["outcome"] = outcome
-        os.makedirs(OUT, exist_ok=True)
-        with open(os.path.join(OUT, "grasp_log.jsonl"), "a") as f:
-            f.write(json.dumps(log) + "\n")
-        print(f"\nRESULT: {outcome.upper()}  (logged to {os.path.join(OUT, 'grasp_log.jsonl')})")
-        print(_GRASP_HINTS[outcome])
-        if outcome in ("missed", "dropped"):
-            grasp.release(c, plan, s, move)
-        else:
-            grasp.place(c, plan, s, move)
+        if not c.get_parameter("yes").value and not ask("Grab it once, test the grip, put it back?"):
+            return
+        g = PickBottle.Goal()
+        g.use_target, g.item_id = False, "test_grasp"                 # the bottle bottle_localizer sees now
+        g.stop_after, g.place_back, g.read_label, g.attempts = "grasp", True, False, 1
+        r = c.action("pick", g, 600.0, feedback=lambda t: print("   " + t, flush=True))
+        outcome = r.outcome or r.status
+        print(f"\nRESULT: {outcome.upper()}  {r.why}  (logged in ~/pill_tests/grasp_log.jsonl on the robot)")
+        print(_GRASP_HINTS.get(outcome, ""))
     except RuntimeError as e:
         print(f"Stopped: {e}")
     finally:
@@ -527,8 +510,8 @@ def test_label():
     ~/stretch_test_results/T16.csv (summarize_results.py) and ~/pill_tests/label_log.jsonl, and every view's
     flattened image is saved to ~/pill_tests/label_*.jpg.
 
-      ros2 launch pill_bottle_nodes nodes.launch.py stage:=label        (stage:=full for mode:=grasped)
-      export GEMINI_API_KEY=...                                         (else EasyOCR only)
+      laptop: ros2 launch pill_bottle_nodes laptop.launch.py stage:=label   (detector + label_reader)
+      laptop: export GEMINI_API_KEY=... before that launch               (else EasyOCR only)
       ros2 run pill_bottle_nodes test_label --ros-args -p expected_drug:=FUNKITOL -p expected_strength:=200MG
 
     mode:=handed (default): you put the bottle in the open claw; the "regrasp" asks you to re-seat it higher.
@@ -545,7 +528,7 @@ def test_label():
     c = start("test_label")
     settings = dict(grasp.GRASP_SETTINGS, **lr.LABEL_SETTINGS, **REGRASP_SETTINGS)
     extra = {"yes": False, "mode": "handed", "trials": 5, "expected_drug": "", "expected_strength": "",
-             "rotate": "cw", "hold_lift": 0.9, "hold_arm": 0.10,
+             "rotate": "cw", "hold_lift": 0.9, "hold_arm": 0.10, "label_reader": "service",
              "repo_testing_dir": "~/stretch2pillbottlesort/testing"}
     for k, v in {**settings, **extra}.items():
         c.declare_parameter(k, v)
@@ -570,7 +553,11 @@ def test_label():
             return
         exp_drug = s["expected_drug"] or input("Drug name printed on the test bottle (Enter = don't check): ").strip()
         exp_strength = s["expected_strength"] or input("Strength on the label, e.g. 200MG (Enter = don't check): ").strip()
-        reader = lr.build_reader(s, print)
+        if s["label_reader"] == "service":           # the label_reader node on the laptop (Gemini needs internet)
+            from .label_reader import RemoteReader
+            reader = RemoteReader(c)
+        else:
+            reader = lr.build_reader(s, print)
         results = _results_logger(s["repo_testing_dir"], "T16", "Label reading at the head camera")
         print(f"\nConditions to cover: {', '.join(LABEL_CONDITIONS)}")
         for trial in range(1, int(s["trials"]) + 1):

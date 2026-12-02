@@ -121,7 +121,7 @@ To see what the cameras see: `ros2 run rqt_image_view rqt_image_view /pill_bottl
 
 ## Label reading (T16) and orientation model (T17)
 
-Tickets with the state machine and test plans: `docs/tickets/T16_label_reading.md`, `docs/tickets/T17_orientation_model.md`.
+Tickets with the state machine and test plans: see the GitHub Issues tab (T16, T17).
 
 ```bash
 pip3 install google-genai easyocr "numpy<2"         # then check numpy is still 1.x

@@ -1,13 +1,13 @@
 """
 Starts the detector, bottle memory, head tracker, head search and approach planner.
 
-  ros2 launch bottle_tracking bottle_tracking.launch.py model_path:=/home/hello-robot/best.pt
+  ros2 launch bottle_tracking bottle_tracking.launch.py model_path:=~/pill_bottle_robot/best.pt
   ros2 launch bottle_tracking bottle_tracking.launch.py detector:=fake   # fake bottle, no YOLO
   ros2 launch bottle_tracking bottle_tracking.launch.py detector:=none   # your own detector publishes
 
-Start the Stretch driver and the head camera first:
-  ros2 launch stretch_core stretch_driver.launch.py broadcast_odom_tf:=True mode:=navigation
-  ros2 launch stretch_core d435i_high_resolution.launch.py
+Run this ON THE LAPTOP (YOLO lives here). First, on the robot:
+  ros2 launch pill_bottle_nodes robot.launch.py mode:=navigation skills:=false
+(stretch_interface switches the driver to navigation mode itself when it drives the base.)
 """
 
 import os

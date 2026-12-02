@@ -36,7 +36,7 @@ def _stub_ros():
     for name in ("rclpy", "rclpy.node", "rclpy.executors", "rclpy.qos", "rclpy.time", "rclpy.duration",
                  "rclpy.action", "rclpy.callback_groups", "sensor_msgs", "sensor_msgs.msg", "std_msgs",
                  "std_msgs.msg", "tf2_ros", "pill_bottle_interfaces", "pill_bottle_interfaces.msg",
-                 "pill_bottle_interfaces.srv", "control_msgs", "control_msgs.action", "trajectory_msgs",
+                 "pill_bottle_interfaces.srv", "pill_bottle_interfaces.action", "control_msgs", "control_msgs.action", "trajectory_msgs",
                  "trajectory_msgs.msg", "geometry_msgs", "geometry_msgs.msg", "builtin_interfaces",
                  "builtin_interfaces.msg"):
         mod(name)
@@ -369,3 +369,46 @@ def test_t6_q_typed_while_recording_still_stops(monkeypatch, tmp_path):
     monkeypatch.setattr(tw, "OUT", str(tmp_path))
     tw.test_range()                  # returns (would hang forever if q were lost)
     assert len(list(tmp_path.glob("T6_range_*.json"))) == 1
+
+
+def test_skill_nodes_and_clients_import():
+    import pill_bottle_nodes.action_io as aio
+    import pill_bottle_nodes.grasp_server as gs
+    import pill_bottle_nodes.label_reader as lr_node
+    import pill_bottle_nodes.look_server as ls
+    import pill_bottle_nodes.navigator as nav
+    import pill_bottle_nodes.task_manager as tmod
+    assert callable(gs.main) and callable(ls.main) and callable(nav.main) and callable(lr_node.main)
+    assert hasattr(aio.ActionIO, "drive_to") and hasattr(tmod, "TaskRunner")
+
+
+def test_navigator_memory_keeps_known_objects_out_of_lidar_obstacles():
+    from pill_bottle_nodes.navigator import NavMemory
+    mem = NavMemory([(1.0, 0.0, 0.05, "bottle_1"), (2.0, 1.0, 0.15, "bin"), (0.5, 0.5, 0.2, "obstacle_1")], {})
+    mem.add_obstacles([(1.0, 0.02, 0.06), (2.05, 1.0, 0.2), (0.0, 2.0, 0.1)])   # bottle, bin, a new box
+    found = mem.found()
+    assert len(found) == 1 and abs(found[0][1] - 2.0) < 1e-6
+    assert len(mem.obstacles()) == 4                                            # 3 known + the new one
+
+
+def test_navigator_lidar_check_before_drives():
+    from pill_bottle_nodes.navigator import move_checked
+
+    class IO:
+        def __init__(self, pts):
+            self.pts, self.done = pts, []
+
+        def scan_robot(self):
+            return self.pts
+
+        def translate(self, m):
+            self.done.append(m)
+
+        def rotate(self, r):
+            self.done.append(r)
+
+    io = IO([(0.5, 0.0)])                     # something 0.5 m ahead
+    ok, why, hit = move_checked(io, "translate", 0.4, {})
+    assert not ok and hit == 0.5 and io.done == []
+    ok, _, _ = move_checked(io, "translate", -0.3, {})   # backing up: clear behind
+    assert ok and io.done == [-0.3]

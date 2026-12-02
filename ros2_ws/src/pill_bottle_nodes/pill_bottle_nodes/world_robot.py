@@ -1,5 +1,6 @@
-# world_robot.py: the robot side of mission.Mission (T18, T13, T12, T15). RosIO is the `io` the mission drives,
-# built on task_manager (moves, grasp, verify, label reading), the head camera + depth, the lidar and tf.
+# world_robot.py: the robot-side building blocks the skill nodes (look_server, grasp_server, navigator) are made of.
+# RosIO talks to the robot directly: moves through motion_node, the head camera + depth, the lidar and tf.
+# (The mission and testers don't use it; they call the skill nodes' actions through action_io.ActionIO.)
 #   look(pan)        head to pan -> YOLO boxes -> depth points -> bottles (with orientation) and the bin, in odom
 #   scan_circles()   lidar -> obstacles in odom;  scan_robot(): lidar points in base_link for the live check
 #   rotate / translate   base moves through motion_node (arm in and lifted clear of the lidar first)
@@ -12,7 +13,6 @@ import time
 import cv2
 import numpy as np
 
-from . import grasp
 from .common import depth_to_meters
 from .geometry import (PLANNER_SETTINGS, box_points, classify_bottle, grasp_center_at_yaw0, look_at,
                        transform_points, wrap)
@@ -31,6 +31,8 @@ ROBOT_WORLD_SETTINGS = {
     "travel_lift": 0.35,           # lift at least this high before driving, so the arm is above the lidar
     "reacquire_m": 0.35,           # a bottle within this of where it should be is the same bottle
     "pick_attempts": 3,
+    "allow_base_moves": True,      # false = never turn/drive the base for a grab; a bottle out of reach is reported
+                                   # (robot.launch.py base_moves:=false sets this on grasp_server)
     "verify_pick": True,
     "drop_clearance_m": 0.08,      # bottle bottom this far above the bin rim when it lets go
     "bin_depth_offset_m": 0.08,    # the camera sees the bin's near wall; its center is about this much farther
@@ -208,6 +210,9 @@ class RosIO:
                 return None, st, plan.message
             if plan.next_step == "reach":
                 return plan, st, ""
+            if not self.s.get("allow_base_moves", True):
+                return None, st, (f"needs a base move ({plan.next_step}) and base moves are paused: put the bottle "
+                                  "within the arm's reach")
             if plan.next_step == "rotate_base":
                 self.rotate(plan.base_rotate)
             else:
@@ -219,45 +224,14 @@ class RosIO:
         return None, st, "too many base moves"
 
     def pick(self, item):
-        st = self.reacquire(item["xyz"])
-        if st is None:
-            return {"status": "missing", "why": "not at the saved spot"}
-        orientation = st.orientation
-        p = self.p
-        for attempt in range(self.s["pick_attempts"]):
-            plan, st2, why = self.reach_plan(st)
-            if plan is None:
-                status = "missing" if st2 is None else "out_of_range"
-                return {"status": status, "why": why, "orientation": orientation}
-            st = st2
-            log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "demo_run", "bottle": item["id"],
-                   "attempt": attempt + 1, "orientation": st.orientation}
-            grasp.approach(self.c, plan, p, self.tm.move, self.say, log)
-            grasp.refine(self.c, p, self.tm.move, self.say, log)
-            outcome = grasp.close_and_check(self.c, plan, p, self.tm.move, self.say, log,
-                                            tag=f"_{item['id']}_try{attempt + 1}")
-            log["outcome"] = outcome
-            self.tm.save_log(log)
-            if outcome in ("held", "slipping"):
-                break
-            grasp.release(self.c, plan, p, self.tm.move)
-            st = self.reacquire(self.to_odom(st))
-            if st is None:
-                return {"status": "missing", "why": "lost it after a missed grab", "orientation": orientation}
-        else:
-            return {"status": "missed", "why": f"{self.s['pick_attempts']} grabs missed", "orientation": orientation}
-        xyz = self.to_odom(st)
-        out = {"status": "picked", "xyz": xyz, "orientation": orientation}
-        if self.s["verify_pick"] and not self.tm.verify():
-            self.say("   (couldn't confirm it's a pill bottle at the head camera; carrying on)")
-            out["verified"] = False
-        if p["read_label"]:
-            current = {"plan": plan}
-            label = self.tm.read_label(current, orientation, log)
-            out["label"] = {k: label.get(k) for k in ("status", "fields", "views", "sources")}
-            if label.get("status") == "regrasp_failed":
-                return {"status": "dropped", "why": "lost it while re-gripping for the label", "orientation": orientation,
-                        "label": out["label"]}
+        """Same as grasp_server's PickBottle (grasp_skill.pick), in this process."""
+        from .grasp_skill import pick
+        r = pick(self, self.tm, item, read_label=self.p.get("read_label", True))
+        out = {k: r[k] for k in ("status", "why", "orientation") if r[k]}
+        if r["xyz"] is not None and r["status"] == "picked":
+            out["xyz"] = r["xyz"]
+        if r["label"]:
+            out["label"] = r["label"]
         return out
 
     # ---------- the bin ----------

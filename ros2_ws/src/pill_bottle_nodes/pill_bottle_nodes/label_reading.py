@@ -21,7 +21,7 @@ CONF_RANK = {"low": 0, "medium": 1, "high": 2}
 
 # Defaults; task_manager and test_label expose each as a ROS parameter.
 LABEL_SETTINGS = {
-    "read_label": True,
+    "read_label": False,                            # paused Dec 2026 (label reading kept; -p read_label:=true)
     "label_required": ["drug_name", "strength"],    # the read counts only when these are found...
     "label_min_confidence": "medium",               # ...at this confidence or better
     "label_yaw_offsets_deg": [0.0, 45.0, -45.0, 90.0, -90.0],   # wrist yaw views, relative to the verify pose

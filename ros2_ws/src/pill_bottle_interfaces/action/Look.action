@@ -1,0 +1,13 @@
+# look_server: point the head and locate bottles / the bin with YOLO boxes + depth.
+# use_target = false: look at head pan `pan` (rad) with the look-around tilt.
+# use_target = true:  look at `target` (odom) and return only what is within `radius` m of it.
+float64 pan
+bool use_target
+geometry_msgs/Point target
+float64 radius
+string[] kinds                   # bottle, bin (empty = both)
+---
+SeenObject[] objects
+string message
+---
+string step

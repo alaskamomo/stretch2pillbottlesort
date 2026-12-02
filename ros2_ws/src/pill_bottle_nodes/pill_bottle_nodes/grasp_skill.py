@@ -1,0 +1,84 @@
+# grasp_skill.py: the pick sequence grasp_server runs for a PickBottle goal (no ROS imports, so it's unit tested
+# with fakes in test/test_grasp_skill.py).
+#   find it again -> plan (turn/drive the base until the planner says "reach") -> approach -> claw-camera refine
+#   -> close + grip test (retries) -> [hold test] -> verify at the head camera -> read the label -> [put it back]
+import time
+
+from . import grasp
+
+RESULT = {"status": "missed", "why": "", "xyz": None, "orientation": "", "outcome": "", "attempts_used": 0,
+          "verified": False, "still_holding": False, "grip_effort": 0.0, "label": None}
+
+
+def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempts=0, hold_test_s=0.0):
+    """item: {"id", "xyz" (odom)} to find it at a remembered spot, or {"id", "state": BottleState} to use a
+    bottle that was just seen. Returns a RESULT-shaped dict."""
+    c, p, say, move = tm.c, tm.p, tm.say, tm.move
+    out = dict(RESULT)
+    st = item.get("state") or io.reacquire(item["xyz"])
+    if st is None:
+        return dict(out, status="missing", why="not at the saved spot")
+    out["orientation"] = st.orientation
+    if stop_after == "plan":
+        plan = c.plan(st)
+        if plan is None:
+            raise RuntimeError("grasp_planner isn't running")
+        say(f"Plan [{plan.next_step}]: {plan.message}")
+        return dict(out, status="planned" if plan.success else "out_of_range", why=plan.message, xyz=io.to_odom(st))
+
+    n = int(attempts) or int(io.s["pick_attempts"])
+    plan, log = None, {}
+    for attempt in range(n):
+        plan, st2, why = io.reach_plan(st)
+        if plan is None:
+            return dict(out, status="missing" if st2 is None else "out_of_range", why=why, attempts_used=attempt)
+        st = st2
+        log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "grasp_server", "bottle": item.get("id", ""),
+               "attempt": attempt + 1, "orientation": st.orientation,
+               "settings": {k: p[k] for k in grasp.GRASP_SETTINGS if k in p}}
+        grasp.approach(c, plan, p, move, say, log)
+        grasp.refine(c, p, move, say, log)
+        outcome = grasp.close_and_check(c, plan, p, move, say, log, tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}")
+        log["outcome"] = outcome
+        tm.save_log(log)
+        out.update(outcome=outcome, attempts_used=attempt + 1)
+        if outcome in ("held", "slipping"):
+            break
+        grasp.release(c, plan, p, move)
+        st = io.reacquire(io.to_odom(st))
+        if st is None:
+            return dict(out, status="missing", why="lost it after a missed grab")
+    else:
+        return dict(out, status="missed", why=f"{n} grabs missed")
+
+    out["xyz"] = io.to_odom(st)
+    current = {"plan": plan}
+
+    def put_back():
+        if place_back:
+            grasp.place(c, current["plan"], p, move)
+            tm.stow_for_base()
+
+    if hold_test_s > 0:
+        move("lift it", joint_lift=min(plan.lift + 0.10, p["lift_max"]))
+        time.sleep(hold_test_s)
+        _, effort = c.finger()
+        out["still_holding"] = effort is not None and abs(effort) >= p["grip_effort_min"]
+        out["grip_effort"] = abs(effort) if effort is not None else 0.0
+    if stop_after == "grasp":
+        put_back()
+        return dict(out, status="picked")
+    if io.s.get("verify_pick", True):
+        out["verified"] = bool(tm.verify())
+        if not out["verified"]:
+            say("   (couldn't confirm it's a pill bottle at the head camera; carrying on)")
+    if stop_after == "verify":
+        return dict(out, status="picked")
+    if read_label:
+        label = tm.read_label(current, st.orientation, log)
+        out["label"] = {k: label.get(k) for k in ("status", "fields", "views", "sources")}
+        if label.get("status") == "regrasp_failed":
+            tm.stow_for_base()
+            return dict(out, status="dropped", why="lost it while re-gripping for the label")
+    put_back()
+    return dict(out, status="picked")

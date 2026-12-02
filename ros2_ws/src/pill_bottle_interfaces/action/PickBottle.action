@@ -1,0 +1,23 @@
+# grasp_server: find the bottle again, line the base up, grab (with retries), verify at the head camera,
+# read the label, and optionally put it back.
+bool use_target                  # false = the bottle bottle_localizer sees right now
+geometry_msgs/Point target       # odom
+string item_id
+string stop_after                # "" | plan | grasp | verify
+bool read_label
+bool place_back                  # put it back down at the end (testers)
+int32 attempts                   # 0 = grasp_server's pick_attempts
+float32 hold_test_s              # > 0: after the grab, lift 10 cm and hold this long (T19b)
+---
+string status                    # picked | planned | missing | out_of_range | missed | dropped | canceled | error
+string why
+geometry_msgs/Point position     # odom, where the bottle was grabbed
+string orientation
+string outcome                   # last grab: held | slipping | dropped | missed
+int32 attempts_used
+bool verified
+bool still_holding               # hold_test_s result
+float32 grip_effort
+string label_json                # label result (status, fields, views, sources) as JSON
+---
+string step

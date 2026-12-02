@@ -1,0 +1,16 @@
+# navigator: drive near (stand = true) or onto a spot around obstacles, checking the lidar before every drive.
+geometry_msgs/Point target       # odom
+bool stand                       # stop stand_off m away (true) or go to the spot itself (false)
+float32 stand_off                # <= 0 = navigator's stand_off_m
+string what                      # for messages: bottle_2, bin, lookout spot
+Circle[] obstacles               # what the caller already knows about (its world memory)
+---
+bool success
+string why
+int32 replans
+int32 detours
+int32 stopped_by_lidar
+int32 drives
+Circle[] obstacles_seen          # new lidar obstacles found on the way
+---
+string step

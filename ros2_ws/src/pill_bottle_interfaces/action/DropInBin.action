@@ -1,0 +1,8 @@
+# grasp_server: with a bottle in the claw, line up beside the bin and drop it in.
+geometry_msgs/Point bin          # odom
+float32 rim_z                    # <= 0 = unknown
+---
+bool success
+string why
+---
+string step

@@ -1,5 +1,5 @@
 # bottle_localizer node: turns the best bottle box + aligned depth into a 3D position and orientation.
-#   subscribes /pill_bottle/detections, /camera/aligned_depth_to_color/image_raw, /camera/color/camera_info, tf,
+#   subscribes /pill_bottle/detections, /camera_throttled/... depth + camera_info (topics.py), tf,
 #              /pill_bottle/orientation_vision (optional, from orientation_classifier; T17)
 #   publishes  /pill_bottle/state  (BottleState in base_link)
 # The orientation is the depth fit combined with the vision model when it's running (orientation.fuse_orientation).
@@ -17,6 +17,7 @@ from tf2_ros import Buffer, TransformListener
 
 from pill_bottle_interfaces.msg import BottleState, Detections
 
+from . import topics
 from .common import depth_to_meters, lookup_matrix
 from .geometry import box_points, classify_bottle, transform_points
 from .orientation import ORIENTATION_SETTINGS, fuse_orientation
@@ -25,8 +26,8 @@ from .orientation import ORIENTATION_SETTINGS, fuse_orientation
 class BottleLocalizerNode(Node):
     def __init__(self):
         super().__init__("bottle_localizer")
-        self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw")
-        self.declare_parameter("info_topic", "/camera/color/camera_info")
+        self.declare_parameter("depth_topic", topics.HEAD_DEPTH)
+        self.declare_parameter("info_topic", topics.HEAD_INFO)
         self.declare_parameter("target_frame", "base_link")
         self.declare_parameter("bottle_class", "pill_bottle")
         self.declare_parameter("min_conf", 0.4)
@@ -45,8 +46,8 @@ class BottleLocalizerNode(Node):
         self.K = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.create_subscription(Image, g("depth_topic"), self.on_depth, 1)
-        self.create_subscription(CameraInfo, g("info_topic"), self.on_info, 1)
+        self.create_subscription(Image, g("depth_topic"), self.on_depth, topics.image_qos())
+        self.create_subscription(CameraInfo, g("info_topic"), self.on_info, topics.image_qos())
         self.create_subscription(Detections, "/pill_bottle/detections", self.on_detections, 1)
         self.create_subscription(String, "/pill_bottle/orientation_vision", self.on_vision, 1)
         self.pub = self.create_publisher(BottleState, "/pill_bottle/state", 1)

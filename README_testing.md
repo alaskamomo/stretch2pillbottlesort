@@ -2,8 +2,7 @@
 
 ```
 testing/                         logging + summary + manual tester + bottle watcher (plain Python)
-docs/github_tickets.txt          older tickets (T0, T1a, T1b, T2, T3a-T3d, T4)
-docs/tickets/                    current tickets, short format: T3, T6-T13, T15-T19 (paste into GitHub issues)
+Tickets: see the GitHub Issues tab
 training/                        Colab notebook for the orientation model (T17)
 ros2_ws/src/bottle_tracking/     ROS 2 package
   bottle_tracking/

@@ -178,6 +178,24 @@ class ActionIO:
                              self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0, p,
                              max_moves=int(self.p.get("max_base_moves", 10)))
 
+    def bin_reach(self, bin_item, drop_clearance=0.08):
+        """Can the arm get over the bin from here, turning only? -> (ok, metres it would have to move up, reason).
+        Same plan as the drop (bottle bottom drop_clearance over the rim, arm to the bin's center)."""
+        from .geometry import PLANNER_SETTINGS, grasp_center_at_yaw0
+        from .orientation_grasp import plan_sequence
+        from .world import to_robot
+        rel = to_robot(self.pose(), bin_item["xyz"][:2])
+        rim = float(bin_item.get("rim_z") or bin_item["xyz"][2])
+        g0 = grasp_center_at_yaw0(self.c.position("link_wrist_yaw"), self.c.position("link_grasp_center"))
+        p = {**PLANNER_SETTINGS, **{k: self.p[k] for k in PLANNER_SETTINGS if k in self.p}}
+        p["base_moves"], p["grasp_depth"] = self.p.get("base_moves", "rotate"), 0.0     # over the center, not past it
+        seq = plan_sequence((rel[0], rel[1], rim), "upright", rim + drop_clearance, 0.0,
+                            self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0, p,
+                            max_moves=int(self.p.get("max_base_moves", 10)))
+        f = seq["final"]
+        move = max(0.0, float(f.get("base_translate", 0.0))) if not seq["ok"] else 0.0
+        return bool(seq["ok"]), move, "" if seq["ok"] else seq["reason"]
+
     def save_map(self, memory, path, title=""):
         from .map_drawing import draw_map
         try:

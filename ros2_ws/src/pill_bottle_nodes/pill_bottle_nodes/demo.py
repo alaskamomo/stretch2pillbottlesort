@@ -82,7 +82,7 @@ class Demo:
         """Bottles accounted for: out on the floor/table + already in the bin (extras not counted)."""
         return len([b for b in self.bottles() if b.get("status") != "extra"])
 
-    def _take(self, kind, xyz, extra, quiet=False):
+    def _take(self, kind, xyz, extra, quiet=False, used=None):
         """Note one thing seen. Returns the memory entry if it's a NEW bottle (or the bin seen for the first time)."""
         if kind == "bin":
             new = self.mem.bin() is None
@@ -98,7 +98,9 @@ class Demo:
             # dropped some in itself, bottles seen in the bin are its own, so they aren't counted again.
             if self.dropped:
                 return None
-            it = self.mem.observe("bottle", xyz, **(extra or {}))
+            it = self.mem.observe("bottle", xyz, exclude=used or (), **(extra or {}))
+            if used is not None:
+                used.add(it["id"])
             if it["id"] not in before:
                 self.mem.set_status(it["id"], "already_in_bin")
                 if not quiet:
@@ -106,7 +108,9 @@ class Demo:
             elif it.get("status") == "seen":
                 self.mem.set_status(it["id"], "already_in_bin")
             return None
-        it = self.mem.observe("bottle", xyz, **(extra or {}))
+        it = self.mem.observe("bottle", xyz, exclude=used or (), **(extra or {}))
+        if used is not None:
+            used.add(it["id"])
         o = (extra or {}).get("orientation")
         if o:                                   # every sighting votes; the bottle keeps the majority answer
             votes = it.setdefault("orient_votes", {})
@@ -126,9 +130,9 @@ class Demo:
 
     def _look_and_take(self, found_iter, quiet=False):
         """Note everything from one look. Returns the NEW bottles (outside the bin)."""
-        new = []
+        new, used = [], set()                    # ids matched in THIS picture: never merge two of them
         for kind, xyz, extra in sorted(found_iter, key=lambda o: o[0] != "bin"):
-            it = self._take(kind, xyz, extra, quiet=quiet)
+            it = self._take(kind, xyz, extra, quiet=quiet, used=used)
             if it is not None and kind == "bottle":
                 new.append(it)
                 n = self.found()
@@ -240,6 +244,8 @@ class Demo:
     def plan_all(self, ids=None):
         self.order = [b for b in self.sort_far_first() if ids is None or b in ids]
         self.note(f"Plan ({len(self.order)} bottle(s), farthest from the bin first):")
+        if ids is None:
+            self._bin_reach()
         for k, bid in enumerate(self.order, 1):
             it = self.mem.get(bid)
             pl = self.io.plan_for(it)
@@ -264,6 +270,21 @@ class Demo:
         n = self.io.count_in_bin(self.mem.bin())
         self.bin_start = n or 0
         self.note(f"Checked the bin first: the head camera sees {'?' if n is None else n} bottle(s) already in it.")
+        self._bin_reach()
+
+    def _bin_reach(self):
+        """Can the arm reach the bin from here (turning only)? Checked BEFORE picking anything up."""
+        if getattr(self, "bin_ok", None) is not None or not hasattr(self.io, "bin_reach") or self.mem.bin() is None:
+            return getattr(self, "bin_ok", True)
+        ok, move_up, why = self.io.bin_reach(self.mem.bin())
+        self.bin_ok = ok
+        if ok:
+            self.note("The arm can reach the bin from here (turning only).")
+        else:
+            self.note(f"The bin is OUT OF RANGE: it would have moved up about {move_up:.2f} m to reach it"
+                      + (f" ({why})" if why and not move_up else "") + ". Not picking anything up: move the bin "
+                      "closer (within about 0.6 m of the robot's center) and run it again.")
+        return ok
 
     def _find_bin(self):
         if self.mem.bin() is not None:
@@ -299,19 +320,33 @@ class Demo:
                 break
             group = [b for b in self.sort_far_first() if b not in self.done]
             self.plan_all(group)
+            if not self._bin_reach():
+                for bid in group:
+                    self.done.add(bid)
+                    self.mem.set_status(bid, "not_picked", why="the bin is out of range")
+                continue
             for bid in group:
+                if getattr(self, "stopped", False):
+                    break
                 self.done.add(bid)
                 k += 1
                 self.fetch(self.mem.get(bid), k)
+            if getattr(self, "stopped", False):
+                break
             if self.found() < self.want_bottles:
                 self.note(f"{self.found()} of {self.want_bottles} found; looking for the rest...")
-        if self.found() < self.want_bottles:
+        if self.found() < self.want_bottles and not getattr(self, "stopped", False):
             def grab_group(_pan, _new):
                 nonlocal k
                 if not self._find_bin():
                     return
                 group = [b for b in self.sort_far_first() if b not in self.done]
                 self.plan_all(group)
+                if not self._bin_reach():
+                    for bid in group:
+                        self.done.add(bid)
+                        self.mem.set_status(bid, "not_picked", why="the bin is out of range")
+                    return
                 for bid in group:
                     self.done.add(bid)
                     k += 1
@@ -330,11 +365,15 @@ class Demo:
         if b is None:
             self.note("No bin: not picking anything up.")
             return
+        if not self._bin_reach():
+            for it in self.bottles(("seen",)):
+                self.mem.set_status(it["id"], "not_picked", why="the bin is out of range")
+            return
         k = 0
         while True:
             # re-sorted every time: a bottle that moved (and was found again) takes its new place in the order
             todo = [x for x in self.sort_far_first() if x not in self.done]
-            if not todo:
+            if not todo or getattr(self, "stopped", False):
                 break
             self.done.add(todo[0])
             k += 1
@@ -345,8 +384,11 @@ class Demo:
         for round_ in range(self.s["replans"] + 1):
             r = self.io.pick(it, attempts=self.s["pick_tries"]) or {}
             status = r.get("status", "missed")
-            if r.get("orientation"):
-                it["orientation"] = r["orientation"]
+            if r.get("orientation"):                       # the close-up look votes too; majority wins
+                votes = it.setdefault("orient_votes", {})
+                key = "upright" if r["orientation"] == "upright" else "lying"
+                votes[key] = votes.get(key, 0) + 1
+                it["orientation"] = max(votes, key=lambda k: (votes[k], k == "upright"))
             if status != "missing" or round_ == self.s["replans"]:
                 break
             self.note(f"  {it['id']} isn't where it was; looking around for it")
@@ -366,8 +408,10 @@ class Demo:
         self.mem.set_status(it["id"], "picked", grab=grab, verified_in_claw=bool(r.get("verified")),
                             tries=r.get("attempts_used", 1))
         if not self.io.drop(self.mem.bin()):
-            self.mem.set_status(it["id"], "dropped", why="couldn't line up with the bin")
-            self.note(f"  {it['id']}: couldn't drop it in the bin")
+            self.mem.set_status(it["id"], "held", why="couldn't reach the bin to drop it")
+            self.note(f"  {it['id']}: couldn't drop it in the bin. STOPPING: it's still in the claw. Take it out "
+                      "by hand (open the claw from the Stretch app or with the runstop).")
+            self.stopped = True
             return
         self.dropped += 1
         self.mem.set_status(it["id"], "in_bin")

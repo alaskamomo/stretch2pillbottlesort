@@ -350,11 +350,13 @@ def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
                    message=(f"Out of reach: the arm would need {arm_grasp:.2f} m (max {p['arm_max']:.2f}). "
                             f"It would have moved up about {d:.2f} m toward it to grab it (base driving is off)."))
         return out
-    if arm_tips < p["arm_min_grasp"]:
+    if arm_tips < p["arm_min_grasp"] - 0.02:                # a centimetre or two inside the minimum is fine
         d = p["arm_min_grasp"] - arm_tips
         out.update(success=False, next_step="drive_base", base_translate=-d,
                    message=f"Too close for the arm: would back up about {d:.2f} m to grab it (base driving is off).")
         return out
+    arm_tips = max(arm_tips, p["arm_min_grasp"])
+    arm_grasp = arm_tips + p["grasp_depth"]
     if orient == "lying":
         off = _axis_off_arm(wrap(axis_yaw - turn))
         if off > math.radians(p["lying_align_deg"]):

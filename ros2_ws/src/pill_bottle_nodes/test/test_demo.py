@@ -322,3 +322,34 @@ def test_floor_pass_finds_a_bottle_the_table_sweep_cant_see():
     d.final_check()
     assert any("Checking the floor" in ln for ln in lines)
     assert io.in_bin == 2 and d.outcome() == "SUCCESS"
+
+
+def test_two_bottles_side_by_side_are_two_bottles():
+    # 8 cm apart, both in the same picture: the 15 cm "same bottle" radius must not merge them
+    io = FakeIO([(0.0, -0.60, 0.76), (0.08, -0.60, 0.76)], bin_xyz=(-0.4, -0.8, 0.3))
+    d = Demo(io, 2, 1, say=lambda t: None)
+    c = d.survey()
+    assert c["bottles_out"] == 2
+
+
+def test_bin_out_of_range_stops_before_grabbing():
+    class IO(FakeIO):
+        def bin_reach(self, b):
+            return False, 0.35, ""
+    io = IO([(0.0, -0.6, 0.76)], bin_xyz=(1.2, -0.2, 0.3))
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.hunt()
+    assert io.picked == [] and any("bin is OUT OF RANGE" in ln for ln in lines)
+    assert any("bin is out of range" in ln for ln in d.report())
+
+
+def test_stops_if_it_cant_drop_the_bottle_it_holds():
+    class IO(FakeIO):
+        def drop(self, b):
+            return False
+    io = IO([(0.0, -0.6, 0.76), (0.3, -0.5, 0.76)])
+    lines = []
+    d = Demo(io, 2, 1, say=lines.append)
+    d.hunt()
+    assert len(io.picked) == 1 and any("STOPPING" in ln for ln in lines)

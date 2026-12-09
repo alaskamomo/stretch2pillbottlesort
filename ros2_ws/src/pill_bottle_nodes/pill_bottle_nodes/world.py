@@ -80,12 +80,13 @@ class WorldMemory:
         self._n[kind] += 1
         return kind if kind == "bin" and self._n[kind] == 1 else f"{kind}_{self._n[kind]}"
 
-    def observe(self, kind, xyz, t=None, **extra):
-        """Something seen at xyz (odom). Merges with the nearest same-kind entry within the radius."""
+    def observe(self, kind, xyz, t=None, exclude=(), **extra):
+        """Something seen at xyz (odom). Merges with the nearest same-kind entry within the radius, except the ids in
+        `exclude` (things already matched in the SAME picture: two bottles side by side are two bottles)."""
         radius = {"bottle": self.s["same_bottle_m"], "bin": self.s["same_bin_m"]}.get(kind, self.s["same_obstacle_m"])
         t = time.time() if t is None else t
         near = [it for it in self.items if it["type"] == kind and _d(it["xyz"], xyz) <= radius
-                and it.get("status") not in ("in_bin",)]
+                and it.get("status") not in ("in_bin",) and it["id"] not in exclude]
         if near:
             it = min(near, key=lambda i: _d(i["xyz"], xyz))
             n = it["n_seen"]

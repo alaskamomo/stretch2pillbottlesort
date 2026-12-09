@@ -156,3 +156,42 @@ def test_knocked_over_between_grabs_is_said_and_replanned():
     r = grasp_skill.pick(io, tm, {"id": "b1", "xyz": (1.0, 2.0, 0.05)}, read_label=False, attempts=3)
     assert r["status"] == "picked" and r["orientation"] == "lying"
     assert any("knocked over now" in t and "replanning" in t for t in said)
+
+
+def test_claw_hits_the_table_backs_off_lifts_first_and_tries_higher():
+    # Dec 9 log: "wrist_extension contact detected" while reaching in -> the whole run stopped
+    tm = FakeTM([9.0])
+    tm.c.joints = {"joint_lift": 0.684}
+    lifts, hit = [], {"n": 0}
+    real_move = tm.move
+
+    def move(label, **j):
+        if "joint_lift" in j:
+            lifts.append((label, j["joint_lift"]))
+        if label.startswith("reach in") and hit["n"] == 0:
+            hit["n"] += 1
+            raise RuntimeError("Move {'wrist_extension': 0.46} failed: driver error 100: wrist_extension contact detected.")
+        real_move(label, **j)
+    tm.move = move
+    r = grasp_skill.pick(FakeIO(), tm, {"id": "b", "xyz": (1.0, 2.0, 0.05)}, read_label=False)
+    assert r["status"] == "picked" and r["attempts_used"] == 2
+    labels = tm.moves
+    i_up = next(i for i, m in enumerate(labels) if m.startswith("lift the claw up off"))
+    i_in = next(i for i, m in enumerate(labels) if m == "pull the arm back in")
+    assert i_up < i_in                                            # lift off the table BEFORE pulling the arm in
+    grab_lifts = [v for lab, v in lifts if lab == "lower to grasp height"]
+    assert grab_lifts[1] == grab_lifts[0] + 0.02                  # second try 2 cm higher
+
+
+def test_cancel_still_stops_the_grab():
+    tm = FakeTM([9.0])
+    real_move = tm.move
+
+    def move(label, **j):
+        if label.startswith("reach in"):
+            raise RuntimeError("canceled (stopped at your request)")
+        real_move(label, **j)
+    tm.move = move
+    import pytest
+    with pytest.raises(RuntimeError):
+        grasp_skill.pick(FakeIO(), tm, {"id": "b", "xyz": (1.0, 2.0, 0.05)}, read_label=False)

@@ -583,3 +583,70 @@ def test_t2_order_bin_then_inside_then_out_and_no_floor_once_all_found():
     assert text.index("Bin at") < text.index("Checked the bin") < text.index("Bottle 3 of 3")
     assert "Checking the floor" not in text and all(t == 0.0 for t in io.tilts)
     assert not getattr(io, "backed", None) and not getattr(io, "drove", None)   # T2: the base never moves
+
+
+def test_no_floor_when_you_say_no():
+    io = BinIO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    lines = []
+    d = Demo(io, 3, 1, {"check_floor": False}, say=lines.append)
+    d.hunt()
+    text = "\n".join(lines)
+    assert "Backed up 0.20 m first" not in text and "Checking the floor" not in text
+    assert "Not checking the floor (you said no)." in text
+
+
+def test_knocked_over_left_alone_when_you_say_no():
+    io = BinIO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    lines = []
+    d = Demo(io, 1, 1, {"knocked_over": False}, say=lines.append)
+    d._take("bin", (0.6, -0.4, 0.85), {"rim_z": 0.85})
+    it = d._take("bottle", (0.0, -0.6, 0.76), {"orientation": "lying", "surface_z": 0.70})
+    d.fetch(it, 1)
+    assert any("is knocked over: leaving it" in ln for ln in lines) and io.picked == []
+    assert d.mem.get(it["id"])["status"] == "not_picked"
+
+
+def test_a_failed_move_skips_that_bottle_and_carries_on():
+    class IO(BinIO):
+        def pick(self, item, attempts=0):
+            if not getattr(self, "boom", False):
+                self.boom = True
+                raise RuntimeError("Move failed: driver error 100: wrist_extension contact detected.")
+            return super().pick(item, attempts)
+    io = IO([(0.0, -0.6, 0.76), (0.3, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    lines = []
+    d = Demo(io, 2, 1, say=lines.append)
+    d.hunt()
+    assert any("Skipping this one and carrying on" in ln for ln in lines) and len(io.picked) == 1
+
+
+def test_results_numbers_and_report(tmp_path, monkeypatch):
+    """The Dec 9 results format: a demo run's numbers, then the report adds them up."""
+    import importlib
+    import os
+    import sys
+    from pill_bottle_nodes.demo_node import results_metrics
+    io = BinIO([(0.0, -0.6, 0.76), (0.3, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    d = Demo(io, 2, 1, say=lambda t: None)
+    d.hunt()
+    d.final_check()
+    m = results_metrics(d, 2, 1, 0, 0, d.counts())
+    assert m["expected_bottles"] == 2 and m["seen_bottles"] == 2 and m["first_plan_ok"] + m["replan_ok"] == 2
+    assert m["true_upright"] == 2 and m["called_upright"] == 2 and m["true_knocked"] == 0
+
+    monkeypatch.setenv("STRETCH_TEST_RESULTS", str(tmp_path))
+    testing = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "testing")
+    sys.path.insert(0, os.path.abspath(testing))
+    import test_logger
+    importlib.reload(test_logger)
+    test_logger.TestLogger("DEMO", "Demo").log("SUCCESS", "2b_bin_0in", m)
+    bad = dict(m, seen_bottles=1, called_knocked=0, true_knocked=1, true_upright=1, called_upright=1, hits=1,
+               first_plan_ok=0, replan_ok=1)
+    test_logger.TestLogger("DEMO", "Demo").log("MISS", "2b_bin_0in", bad)
+    import results_report
+    importlib.reload(results_report)
+    text = results_report.report("DEMO", results_report.load("DEMO"))
+    assert "Passes: 1  Fails: 1" in text and "Success Rate of 2 Runs: 1/2 (50%)" in text
+    assert "Pill Bottle Spotting Accuracy: 3/4 (75%)" in text
+    assert "Knocked Over: 0/1 (0%)" in text and "Up Right: 3/3 (100%)" in text
+    assert "Hit Table: 1" in text and "# of Original Plan Working: 2" in text and "# of Replans Success: 1" in text

@@ -136,7 +136,10 @@ class ActionIO:
         r = self._call("pick", g, 900.0)
         if r.status == "canceled":
             raise RuntimeError("pick was canceled")
+        import re
+        hit = re.search(r"\[hit the table (\d+)x\]", r.why or "")
         out = {"status": r.status if r.status != "error" else "missed", "why": r.why,
+               "hits": int(hit.group(1)) if hit else 0,
                "orientation": r.orientation or None, "verified": r.verified, "attempts_used": r.attempts_used,
                "outcome": r.outcome}
         if r.status == "picked":

@@ -44,6 +44,8 @@ class GraspServer(SkillServer):
                  place_back=g.place_back, attempts=g.attempts, hold_test_s=g.hold_test_s)
         res = PickBottle.Result()
         res.status, res.why, res.orientation, res.outcome = r["status"], r["why"], r["orientation"], r["outcome"]
+        if r.get("hits"):
+            res.why = (res.why + " " if res.why else "") + f"[hit the table {r['hits']}x]"
         res.attempts_used, res.verified = int(r["attempts_used"]), bool(r["verified"])
         res.still_holding, res.grip_effort = bool(r["still_holding"]), float(r["grip_effort"])
         if r["xyz"] is not None:

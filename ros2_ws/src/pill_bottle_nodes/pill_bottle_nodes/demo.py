@@ -48,6 +48,8 @@ DEMO_SETTINGS = {
     "floor_z": 0.10,               # a bottle whose surface is below this (m) is on the floor
     "check_each_drop": True,       # look into the bin after every drop
     "full_sweep": False,           # keep looking after all the bottles are found (off: stop once it has them all)
+    "check_floor": True,           # T1b / demo ask "Check the floor?": no = no back-up at the start, no floor looks
+    "knocked_over": True,          # T1b / demo ask "Look for knocked-over bottles?": no = knocked-over ones are left
     "survey_drive_to_bin": False,  # survey() (T2, T1a): the base never moves; the head looks down into the bin
 }
 
@@ -75,6 +77,7 @@ class Demo:
         self.plans = {}            # bottle id -> plan summary (plan_all)
         self.events = []           # (time, text) for the report / recorder
         self.dropped = 0
+        self.hits = 0              # times the arm hit something (and backed off) while grabbing
         self.done = set()          # bottle ids already tried
         self.extra_bottles = 0     # seen beyond the number asked for (left alone)
 
@@ -370,7 +373,7 @@ class Demo:
     def hunt(self):
         """Sweep. The moment a bottle is seen: look around it for others, then pick up those (farthest from the bin
         first), bin them, and carry on sweeping from there for the rest."""
-        if self.s["start_back_up_m"] > 0 and hasattr(self.io, "back_up"):
+        if self.s["check_floor"] and self.s["start_back_up_m"] > 0 and hasattr(self.io, "back_up"):
             self.io.back_up(self.s["start_back_up_m"])
             self.note(f"Backed up {self.s['start_back_up_m']:.2f} m first, in case a bottle is on the floor next to me.")
         start_yaw = self.io.pose()[2]
@@ -400,12 +403,15 @@ class Demo:
                     break
                 self.done.add(bid)
                 k += 1
-                self.fetch(self.mem.get(bid), k)
+                self._fetch_safe(self.mem.get(bid), k)
             if getattr(self, "stopped", False):
                 break
             if self.found_total() < self.want_bottles:
                 self.note(f"{self.found_total()} of {self.want_bottles} found; looking for the rest...")
-        if self.found_total() < self.want_bottles and not getattr(self, "stopped", False):
+        if self.found_total() < self.want_bottles and not getattr(self, "stopped", False) \
+                and not self.s["check_floor"]:
+            self.note("Not checking the floor (you said no).")
+        elif self.found_total() < self.want_bottles and not getattr(self, "stopped", False):
             def grab_group(_pan, _new):
                 nonlocal k
                 if not self._find_bin():
@@ -420,7 +426,7 @@ class Demo:
                 for bid in group:
                     self.done.add(bid)
                     k += 1
-                    self.fetch(self.mem.get(bid), k)
+                    self._fetch_safe(self.mem.get(bid), k)
             self._floor_pass(list(self.sweep), grab_group, world=True)
         if self.found_total() < self.want_bottles:
             self.note(f"Only found {self.found_total()} of {self.want_bottles} bottle(s) after the table and floor sweeps.")
@@ -447,7 +453,7 @@ class Demo:
                 break
             self.done.add(todo[0])
             k += 1
-            self.fetch(self.mem.get(todo[0]), k)
+            self._fetch_safe(self.mem.get(todo[0]), k)
 
     def bin_in_the_way(self, robot_xy, bottle_xy):
         """Would the claw's path from the robot to the bottle (plus a little past it) pass over/into the bin?"""
@@ -486,7 +492,28 @@ class Demo:
         self.note(f"  the bin is in the claw's way to {it['id']} and there's no clear angle within reach")
         return False
 
+    def _fetch_safe(self, it, k):
+        """fetch(), but a failed move (the arm hit something it couldn't back off from) doesn't end the whole run:
+        that bottle is marked and it carries on with the next (Dec 9: the run stopped mid-test)."""
+        try:
+            self.fetch(it, k)
+        except Exception as e:
+            if "cancel" in str(e).lower() or isinstance(e, KeyboardInterrupt):
+                raise
+            self.note(f"  {it['id']}: {e}. Skipping this one and carrying on.")
+            self.mem.set_status(it["id"], "missed", why=str(e))
+
     def fetch(self, it, k):
+        if not self.s["knocked_over"] and orientation_word(it.get("orientation")) == "knocked over":
+            self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])} is knocked over: leaving it (you said not to do "
+                      "knocked-over bottles)")
+            self.mem.set_status(it["id"], "not_picked", why="knocked over (you said to leave those)")
+            return
+        if not self.s["check_floor"] and self.on_floor(it):
+            self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])} is on the floor: leaving it (you said not to check "
+                      "the floor)")
+            self.mem.set_status(it["id"], "not_picked", why="on the floor (you said not to check the floor)")
+            return
         self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])} ({orientation_word(it.get('orientation'))}): picking it up")
         if not self.avoid_bin(it):
             self.mem.set_status(it["id"], "not_picked", why="the bin is in the way from every angle it can reach")
@@ -496,6 +523,9 @@ class Demo:
                       and b.get("status") not in ("in_bin", "already_in_bin", "extra")]
             r = self.io.pick(dict(it, avoid=others), attempts=self.s["pick_tries"]) or {}
             status = r.get("status", "missed")
+            self.hits += int(r.get("hits", 0) or 0)
+            if round_ > 0 or int(r.get("attempts_used", 1) or 1) > 1 or r.get("hits"):
+                it["replanned"] = True
             if r.get("orientation"):                       # the close-up look votes too; majority wins
                 votes = it.setdefault("orient_votes", {})
                 key = "upright" if r["orientation"] == "upright" else "lying"
@@ -521,6 +551,7 @@ class Demo:
                             tries=r.get("attempts_used", 1))
         ok = self.io.drop(self.mem.bin())
         if not ok:                                   # replan: find the bin again from here and try once more
+            it["replanned"] = True
             self.note("  couldn't drop it; looking for the bin again and replanning the drop")
             for p in [math.radians(a) for a in self.s["look_pans_deg"]]:
                 self._look_and_take(self.io.look(p), quiet=True)
@@ -555,7 +586,7 @@ class Demo:
             d = self.s["floor_see_min_m"] - math.hypot(*rel) + 0.05
             self.note(f"  it was on the floor {math.hypot(*rel):.2f} m from me: backing up {d:.2f} m to see it")
             self.io.back_up(d)
-        spots = [(x, y, z)] + ([] if floor else [(x, y, 0.03)])
+        spots = [(x, y, z)] + ([] if floor or not self.s["check_floor"] else [(x, y, 0.03)])
         return spots
 
     def relocate(self, it):

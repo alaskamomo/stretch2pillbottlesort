@@ -10,6 +10,22 @@ RESULT = {"status": "missed", "why": "", "xyz": None, "orientation": "", "outcom
           "verified": False, "still_holding": False, "grip_effort": 0.0, "label": None}
 
 
+def back_off(move, p, c):
+    """After hitting something (Dec 9 log: 'wrist_extension contact detected' with the claw on the table): FIRST lift
+    the claw up off it, then open, pull the arm in, level the wrist. Pulling in while still pressing on the table
+    fails too (that's what stopped the run). Each step on its own, so one failing doesn't stop the rest."""
+    lift = c.joints.get("joint_lift", 0.5) if hasattr(c, "joints") else 0.5
+    for label, j in (("lift the claw up off whatever it hit", {"joint_lift": min(lift + 0.05, p.get("lift_max", 1.05))}),
+                     ("open the claw", {"gripper_aperture": p.get("gripper_open", 0.10)}),
+                     ("pull the arm back in", {"wrist_extension": 0.0}),
+                     ("level the wrist", {"joint_wrist_pitch": 0.0})):
+        try:
+            move(label, **j)
+        except Exception as e:
+            if "cancel" in str(e).lower():
+                raise
+
+
 def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempts=0, hold_test_s=0.0):
     """item: {"id", "xyz" (odom)} to find it at a remembered spot, or {"id", "state": BottleState} to use a
     bottle that was just seen. Returns a RESULT-shaped dict."""
@@ -27,7 +43,7 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         return dict(out, status="planned" if plan.success else "out_of_range", why=plan.message, xyz=io.to_odom(st))
 
     n = int(attempts) or int(io.s["pick_attempts"])
-    plan, log = None, {}
+    plan, log, bump = None, {}, 0.0
     for attempt in range(n):
         plan, st2, why = io.reach_plan(st)
         if plan is None:
@@ -36,17 +52,33 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "grasp_server", "bottle": item.get("id", ""),
                "attempt": attempt + 1, "orientation": st.orientation,
                "settings": {k: p[k] for k in grasp.GRASP_SETTINGS if k in p}}
-        grasp.approach(c, plan, p, move, say, log)
-        if p.get("use_gripper_refine", False) and str(p.get("base_moves", "all")) == "all":
-            grasp.refine(c, p, move, say, log)    # claw camera only when asked for (it nudges the base)
-        outcome = grasp.close_and_check(c, plan, p, move, say, log, tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}",
-                                        confirm=getattr(io, "bottle_in_claw", None))
+        if bump:                                  # it hit something last time: come in a bit higher
+            plan.lift = min(plan.lift + bump, p.get("lift_max", 1.05))
+            plan.lift_clear = max(plan.lift_clear, plan.lift + 0.05)
+        try:
+            grasp.approach(c, plan, p, move, say, log)
+            if p.get("use_gripper_refine", False) and str(p.get("base_moves", "all")) == "all":
+                grasp.refine(c, p, move, say, log)    # claw camera only when asked for (it nudges the base)
+            outcome = grasp.close_and_check(c, plan, p, move, say, log,
+                                            tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}",
+                                            confirm=getattr(io, "bottle_in_claw", None))
+        except Exception as e:
+            if "cancel" in str(e).lower():
+                raise                             # stopped at your request: really stop
+            # Dec 9: the claw hit the table and the whole test stopped. Back off, come in higher, try again.
+            say(f"   the arm hit something ({e}); backing off and trying again "
+                f"{(bump + p.get('collision_bump_m', 0.02)) * 100:.0f} cm higher")
+            back_off(move, p, c)
+            bump += p.get("collision_bump_m", 0.02)
+            out["hits"] = out.get("hits", 0) + 1
+            outcome = "hit"
         log["outcome"] = outcome
         tm.save_log(log)
         out.update(outcome=outcome, attempts_used=attempt + 1)
         if outcome in ("held", "slipping"):
             break
-        grasp.release(c, plan, p, move)
+        if outcome != "hit":
+            grasp.release(c, plan, p, move)
         before = st.orientation
         st = io.reacquire(io.to_odom(st))
         if st is None:

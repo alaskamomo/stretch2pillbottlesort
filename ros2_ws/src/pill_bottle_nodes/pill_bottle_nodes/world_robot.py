@@ -36,6 +36,7 @@ ROBOT_WORLD_SETTINGS = {
     "look_lift": 0.85,             # before a look the arm comes in and, if higher, down to this lift (m): above a table
                                    # (never under it) and below the head camera's line of sight
     "look_lift_above": 0.95,       # ...only when the lift is above this (the "hold it up to the camera" pose)
+    "floor_tilt_below": -0.6,      # a head tilt below this is a floor look (the arm goes up to look_lift first)
     "floor_turn_rad": 0.6,         # floor looks more than this far to the side: turn the base and look past the front
     "drive_up_max_m": 1.50,        # a bottle or the bin out of the arm's reach -> turn to face it, drive up (up to this
                                    # much per bottle), then replan. Big on purpose: where the robot starts shouldn't
@@ -51,6 +52,7 @@ ROBOT_WORLD_SETTINGS = {
     # Upright vs knocked over: how high the bottle's TOP is over the table right under it. Upright ~8 cm, knocked
     # over ~4 cm (one bottle diameter). Each look prints "top N cm". If yours differ, set the cut-offs halfway:
     #   ros2 param set /look_server upright_top_min_m 0.06     (and /grasp_server, which looks again before a grab)
+    "same_box_bottle_m": 0.05,     # two bottle boxes in one picture closer than this = the same bottle
     "bottle_det_conf": 0.25,       # bottles in ANY look: a knocked-over bottle scores lower than an upright one.
                                    # Below det_conf it must also be bottle-sized:
     "bottle_max_size_m": 0.14,     # ...no side of its depth points longer than this
@@ -89,18 +91,30 @@ class RosIO:
             return False
         return e is not None and abs(e) >= self.p.get("grip_effort_min", 3.0)
 
-    def clear_view(self):
+    def clear_view(self, floor=False):
         """Arm in and (if it's up at the camera) down to look_lift, before EVERY look (Dec 9: the raised arm hid the
         bottle and it was 'lost'). Same while holding a bottle. (The one time the arm is meant to be in view is the
         "hold it up to the head camera" check, which doesn't go through here.)"""
         j = self.c.joints
         if j.get("wrist_extension", 0.0) > 0.02:
-            self.tm.move("arm in (out of the camera's view)", wrist_extension=0.0)
+            try:
+                self.tm.move("arm in (out of the camera's view)", wrist_extension=0.0)
+            except Exception as e:
+                if "cancel" in str(e).lower():
+                    raise
+                # the claw is resting on something (Dec 9 log): lift it off first, then pull the arm in
+                self.say(f"   pulling the arm in hit something ({e}); lifting it 5 cm first")
+                self.tm.move("lift the claw up off it", joint_lift=min(j.get("joint_lift", 0.5) + 0.05, 1.05))
+                self.tm.move("arm in (out of the camera's view)", wrist_extension=0.0)
         if j.get("joint_lift", 0.0) > self.s["look_lift_above"]:
             self.tm.move("lift down (out of the camera's view)", joint_lift=self.s["look_lift"], joint_wrist_pitch=0.0)
+        elif floor and j.get("joint_lift", 1.0) < self.s["look_lift"] - 0.05:
+            # looking DOWN at the floor: a low arm is right in the picture (Dec 9: "not there" for a floor bottle
+            # because the arm covered it). Arm in first, then up to table height, out of the way.
+            self.tm.move("lift the arm up out of the floor view", joint_lift=self.s["look_lift"], joint_wrist_pitch=0.0)
 
     def head(self, pan, tilt):
-        self.clear_view()
+        self.clear_view(floor=tilt < self.s["floor_tilt_below"])
         pan = max(-4.0, min(1.7, pan))
         self.tm.move("look", joint_head_pan=pan, joint_head_tilt=max(-1.5, min(0.5, tilt)))
 
@@ -192,7 +206,7 @@ class RosIO:
                 continue
             odom = _tp(T_odom_base, [xyz])[0]
             out.append((kind, xyz, tuple(float(v) for v in odom), extra))
-        return out
+        return dedupe_bottles(out, self.s["same_box_bottle_m"])
 
     def _param(self, k):
         """A setting, read LIVE from the node's parameters when it has one (ros2 param set takes effect at once)."""
@@ -344,8 +358,8 @@ class RosIO:
             if plan is None:
                 raise RuntimeError("grasp_planner isn't running")
             self.say(f"   plan [{plan.next_step}]: {plan.message}")
-            if (not plan.success and base_mode(self.s) == "rotate" and plan.next_step == "drive_base"
-                    and plan.base_translate != 0):
+            if (base_mode(self.s) == "rotate" and plan.next_step == "drive_base"
+                    and abs(plan.base_translate) > 0.01):    # too far: drive up; too close (floor): back up
                 if not self.drive_up((st.position.x, st.position.y), plan.base_translate, "the bottle"):
                     return None, st, plan.message
                 st = self.reacquire(target)
@@ -398,6 +412,7 @@ class RosIO:
 
     def drop(self, bin_item):
         self._driven = 0.0                         # drive_up budget, per drop
+        bump, hits = 0.0, 0
         rim = bin_item.get("rim_z")
         bin_odom = bin_item["xyz"]
         for _ in range(self.p["max_base_moves"] + 1):
@@ -438,13 +453,33 @@ class RosIO:
                 self.translate(plan["base_translate"])
                 continue
             m = self.tm.move
-            m("retract the arm", wrist_extension=0.0)
-            m("lift over the bin rim", joint_lift=plan["lift_clear"])
-            m("point the wrist out", joint_wrist_yaw=0.0)
-            if plan["base_translate"] and mode == "all":
-                m(f"line up with the bin ({plan['base_translate']:+.3f} m)", translate_mobile_base=plan["base_translate"])
-            m("reach over the bin", wrist_extension=plan["arm_grasp"])
-            m("lower toward the rim", joint_lift=plan["lift"])
+            try:
+                m("retract the arm", wrist_extension=0.0)
+                m("lift over the bin rim", joint_lift=min(plan["lift_clear"] + bump, 1.05))
+                m("point the wrist out", joint_wrist_yaw=0.0)
+                if plan["base_translate"] and mode == "all":
+                    m(f"line up with the bin ({plan['base_translate']:+.3f} m)",
+                      translate_mobile_base=plan["base_translate"])
+                m("reach over the bin", wrist_extension=plan["arm_grasp"])
+                m("lower toward the rim", joint_lift=min(plan["lift"] + bump, 1.05))
+            except Exception as e:
+                if "cancel" in str(e).lower() or hits >= 2:
+                    raise
+                # hit the bin or the table: keep holding the bottle, back off, come in higher (Dec 9)
+                hits += 1
+                bump += 0.04
+                self.say(f"   the arm hit something on the way to the bin ({e}); backing off and trying "
+                         f"{bump * 100:.0f} cm higher")
+                lift_now = self.c.joints.get("joint_lift", plan["lift"])
+                for label, j in (("lift up off it", {"joint_lift": min(lift_now + 0.05, 1.05)}),
+                                 ("pull the arm back in", {"wrist_extension": 0.0}),
+                                 ("lift up", {"joint_lift": min(plan["lift_clear"] + bump, 1.05)})):
+                    try:
+                        m(label, **j)
+                    except Exception as e2:
+                        if "cancel" in str(e2).lower():
+                            raise
+                continue
             m("let go", gripper_aperture=self.p["gripper_open"])
             time.sleep(self.s["drop_wait_s"])
             m("lift clear", joint_lift=plan["lift_clear"])
@@ -488,6 +523,18 @@ class RosIO:
         except Exception:
             pose = None
         return cv2.imwrite(path, draw_map(memory, pose, self.path, title=title))
+
+
+def dedupe_bottles(found, within_m=0.05):
+    """The detector sometimes draws two boxes on ONE bottle (Dec 9: one bottle counted twice -> an "extra" bottle).
+    Bottles in the same picture closer than within_m are one bottle: keep the most confident box."""
+    keep = []
+    for f in sorted(found, key=lambda f: -float(f[3].get("confidence", 0.0))):
+        if f[0] == "bottle" and any(k[0] == "bottle" and math.hypot(k[1][0] - f[1][0], k[1][1] - f[1][1]) < within_m
+                                    for k in keep):
+            continue
+        keep.append(f)
+    return keep
 
 
 def bottle_in_bin_box(bottle_box, bin_box, bottle_dist, wall_dist, inside_frac=0.7, wall_slack=0.02):

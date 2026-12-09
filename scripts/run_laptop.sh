@@ -124,5 +124,7 @@ done
 echo; echo "================ Summary ================"
 for r in "${RESULTS[@]}"; do printf "  %-15s %s\n" "$(field "$r" 1)" "$(field "$r" 2)"; done
 echo "Node logs: $LOGDIR"
+echo; python3 "$HOME/stretch2pillbottlesort/testing/results_report.py" 2>/dev/null || true
+echo "Results again any time: python3 ~/stretch2pillbottlesort/testing/results_report.py"
 echo "Pass/fail per trial: python3 ~/stretch2pillbottlesort/testing/summarize_results.py --session latest"
 echo "Accuracy table:      ~/stretch_test_results/accuracy.md   Videos: ~/pill_tests/videos/"

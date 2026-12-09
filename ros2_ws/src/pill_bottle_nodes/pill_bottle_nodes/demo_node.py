@@ -109,7 +109,9 @@ def reset_pose(tm, st=None):
         st.say("Resetting: arm in and down out of the camera's view, wrist stowed, head to its default.")
     tm.move("reset: arm in", wrist_extension=0.0)
     tm.move("reset: stow the wrist", joint_wrist_yaw=tm.p["wrist_stow"], joint_wrist_pitch=0.0)
-    tm.move("reset: lift down", joint_lift=float(tm.p.get("look_lift", 0.25)))
+    from .world_robot import ROBOT_WORLD_SETTINGS
+    # table height (0.85 m): out of the head camera's view and never down under the table (was 0.25 m)
+    tm.move("reset: lift to table height", joint_lift=float(tm.p.get("look_lift", ROBOT_WORLD_SETTINGS["look_lift"])))
     tm.move("reset: open the claw", gripper_aperture=float(tm.p.get("gripper_open", 0.10)))
     tm.move("reset: head to default", joint_head_pan=0.0, joint_head_tilt=0.0)
 
@@ -124,6 +126,22 @@ def _go(name, fn):
 # the demo, T1a, T1b
 # =====================================================================================================
 
+def results_metrics(demo, n, bins, inside, knocked, c):
+    """The numbers testing/results_report.py adds up (Dec 9 results format)."""
+    out = [b for b in demo.bottles() if b.get("status") not in ("extra", "already_in_bin")]
+    called_k = sum(1 for b in out if orientation_word(b.get("orientation")) == "knocked over")
+    return {"report_v": 1, "expected_bottles": n, "seen_bottles": c["bottles_seen"], "expected_bins": bins,
+            "bin_seen_n": c["bin_seen"], "in_bin_expected_n": inside, "in_bin_seen_n": c["bottles_already_in_bin"],
+            "extra_bottles_n": c["extra_bottles"], "false_bin": int(bins == 0 and bool(c["bin_seen"])),
+            "true_upright": max(0, n - inside - knocked), "true_knocked": knocked,
+            "called_upright": len(out) - called_k, "called_knocked": called_k,
+            "hits": getattr(demo, "hits", 0),
+            "lost": sum(1 for b in demo.bottles() if b.get("status") == "missing"),
+            "grip_fail": sum(1 for b in demo.bottles() if b.get("status") in ("missed", "dropped", "held")),
+            "first_plan_ok": sum(1 for b in demo.bottles() if b.get("status") == "in_bin" and not b.get("replanned")),
+            "replan_ok": sum(1 for b in demo.bottles() if b.get("status") == "in_bin" and b.get("replanned"))}
+
+
 def _demo(tm, st, io, test_id, act):
     from .testers_world import stamp, yes
     if not tm.c.wait_joints():
@@ -134,12 +152,18 @@ def _demo(tm, st, io, test_id, act):
         return
     n, bins, inside = got
     cond = _label(n, bins, inside)
+    from .testers_world import ask_line
+    knocked = int(ask_line("How many of the bottles OUT of the bin are knocked over? (for the results)", "0") or 0)
+    opts = {}
+    if act:                              # T1b / demo
+        opts["check_floor"] = yes("Check the floor?", True)
+        opts["knocked_over"] = yes("Look for knocked-over bottles?", True)
     if act and not tm.p["confirm"] and not yes("The arm and the base (turning only) will move on their own. Area "
                                                "clear, hand on the runstop. Start?", False):
         return
     st.start(f"{test_id}_{cond}")
     t0 = time.time()
-    demo = Demo(io, n, bins, tm.p, st.say)
+    demo = Demo(io, n, bins, {**tm.p, **opts}, st.say)
     folder = os.path.join(OUT, f"{test_id}_{stamp()}")
     outcome = "ERROR"
     try:
@@ -181,13 +205,14 @@ def _demo(tm, st, io, test_id, act):
          "bins_expected": bins, "bin_seen": c["bin_seen"], "planned_ok": sum(1 for p in demo.plans.values() if p["ok"]),
          "out_of_range": sum(1 for p in demo.plans.values() if p["move_up_m"] > 0),
          "total_time_s": round(time.time() - t0)}
+    m.update(results_metrics(demo, n, bins, inside, knocked, c))
     if act:
         m.update(in_bin=len(demo.bottles(("in_bin",))), bin_camera_count=demo.mem.bin_camera_count,
                  verified_in_claw=sum(1 for b in demo.bottles() if b.get("verified_in_claw")),
                  seen_in_bin=sum(1 for b in demo.bottles() if b.get("seen_in_bin")))
-        if yes("Did the robot hit anything / knock a bottle over?"):
-            outcome = "COLLISION"
-    names = {"DEMO": "Friday demo (turn only)", "T1a": "Find bottles + bin and plan each grab",
+        hits = ask_line(f"How many times did it hit the table? (it counted {demo.hits})", str(demo.hits)).strip()
+        m["hits"] = int(hits) if hits.isdigit() else demo.hits
+    names = {"DEMO": "Demo (T1b): find, grab, bin, check", "T1a": "Find bottles + bin and plan each grab",
              "T1b": "Carry out the plan (pick, check, bin, check)"}
     _log(tm, test_id, names[test_id], outcome, cond, m, notes=f"report: {folder}")
     print(f"Saved the report in {folder}")
@@ -205,7 +230,7 @@ def t1a_plan():
 
 def t1b_act():
     """T1b: T1a, then carry out the plan, replanning if a bottle moved."""
-    _go("t1b_act", lambda tm, st, io: _demo(tm, st, io, "T1b", True))
+    _go("t1b_act", lambda tm, st, io: _demo(tm, st, io, "DEMO", True))   # T1b is the demo now (Dec 9)
 
 
 # =====================================================================================================
@@ -224,6 +249,8 @@ def _t2(tm, st, io):
         if got is None:
             break
         n, bins, inside = got
+        from .testers_world import ask_line
+        knocked = int(ask_line("How many of the bottles OUT of the bin are knocked over? (for the results)", "0") or 0)
         cond = _label(n, bins, inside)
         if trial > 1:
             reset_pose(tm, st)
@@ -249,7 +276,8 @@ def _t2(tm, st, io):
         st.end(outcome)
         _save(os.path.join(OUT, f"T2_{stamp()}"), demo)
         _log(tm, "T2", "Count the bottles and the bin (head camera, look-around)", outcome, cond,
-             dict(c, in_bin_expected=inside, time_s=round(time.time() - t0, 1)))
+             dict(c, in_bin_expected=inside, time_s=round(time.time() - t0, 1),
+                  **results_metrics(demo, n, bins, inside, knocked, c)))
 
 
 def t2_count():

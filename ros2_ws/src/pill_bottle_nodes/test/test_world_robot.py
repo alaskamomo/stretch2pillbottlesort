@@ -572,3 +572,69 @@ def test_orientation_on_a_table_with_depth_only_on_cap_and_label(orientation, ax
     depth_t, _ = render(np.vstack([pts, table]), c.T_base_cam)
     found = io.locate(frame_msg([det("pill_bottle", box)]), depth_msg(depth_t), SimpleNamespace(k=K))
     assert len(found) == 1 and found[0][3]["orientation"] == orientation, found[0][3]
+
+
+def test_too_close_backs_up_even_when_the_planner_calls_it_a_success():
+    # Dec 9: "it doesn't even back up anymore" -- a drive_base step with success=True was refused in turn-only mode
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    st = SimpleNamespace(orientation="lying", position=SimpleNamespace(x=0.05, y=-0.2, z=0.02))
+    plans = iter([SimpleNamespace(success=True, next_step="drive_base", base_translate=-0.12, message="too close"),
+                  SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
+    c.plan = lambda s: next(plans)
+    io.reacquire = lambda target: st
+    io.to_odom = lambda s: (0.05, -0.2, 0.02)
+    plan, _, _ = io.reach_plan(st)
+    assert plan is not None
+    drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert drives and drives[0] < 0
+
+
+def test_floor_look_lifts_the_arm_out_of_the_picture_first():
+    # Dec 9: a floor bottle was "not there" because the low arm covered it
+    c = FakeClient(cam_matrix())
+    tm = FakeTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0})
+    c.joints.update(joint_lift=0.35, wrist_extension=0.2)
+    io.head(0.0, -0.85)
+    lifts = [m[1]["joint_lift"] for m in tm.moves if "joint_lift" in m[1]]
+    arm = [i for i, m in enumerate(tm.moves) if "wrist_extension" in m[1]]
+    up = [i for i, m in enumerate(tm.moves) if "joint_lift" in m[1]]
+    assert lifts == [io.s["look_lift"]] and arm[0] < up[0]          # arm in first, then up
+    tm.moves.clear()
+    c.joints.update(joint_lift=0.35, wrist_extension=0.0)
+    io.head(0.0, -0.40)                                                 # a table look: the lift stays where it is
+    assert not any("joint_lift" in m[1] for m in tm.moves)
+
+
+def test_two_boxes_on_one_bottle_are_one_bottle():
+    # Dec 9 picture 170928: the detector drew two boxes on the same bottle -> counted as two
+    io, c, _ = make_io()
+    depth, box = render(cylinder((1.2, 0.0, 0.04)), c.T_base_cam)
+    inner = (box[0] + 3, box[1] + 3, box[2] - 3, box[3] - 3)
+    found = io.locate(frame_msg([det("pill_bottle", box, 0.9), det("pill_bottle", inner, 0.6)]), depth_msg(depth),
+                      SimpleNamespace(k=K))
+    assert len(found) == 1 and found[0][3]["confidence"] == 0.9
+    a = wr.dedupe_bottles([("bottle", (1.0, 0.0, 0.7), None, {"confidence": 0.5}),
+                           ("bottle", (1.12, 0.0, 0.7), None, {"confidence": 0.8})])
+    assert len(a) == 2                                                  # 12 cm apart: two bottles side by side
+
+
+def test_arm_stuck_on_the_table_lifts_then_pulls_in():
+    # Dec 9 log line 50: look_server's "arm in" failed (claw resting on the table) and the run died
+    c = FakeClient(cam_matrix())
+    tm = FakeTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0})
+    c.joints.update(joint_lift=0.68, wrist_extension=0.46)
+    calls = {"n": 0}
+    real = tm.move
+
+    def move(label, **j):
+        if "wrist_extension" in j and calls["n"] == 0:
+            calls["n"] += 1
+            raise RuntimeError("driver error 100: wrist_extension contact detected.")
+        real(label, **j)
+    tm.move = move
+    io.clear_view()
+    assert tm.moves[0][1] == {"joint_lift": pytest.approx(0.73)} and tm.moves[1][1] == {"wrist_extension": 0.0}

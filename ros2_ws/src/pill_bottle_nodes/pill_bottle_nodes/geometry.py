@@ -133,6 +133,11 @@ PLANNER_SETTINGS = {
     # min_table_clearance: claw center at least this far above the table (Dec 9: 0.035 scraped it; the bottle is
     # only 8 cm tall, so more than 0.04 would grab above its middle)
     "lying_min_clear": 0.02, "grasp_frac_upright": 0.50, "lying_align_deg": 35.0,
+    # The yellow gripper-camera mount hangs below the claw. With the wrist level, its bottom is this far below the
+    # grasp center (m); the claw never goes lower than that + table_gap over the surface (Dec 9: it hit the table).
+    # Measure it: claw level, ruler from the middle of the fingers down to the bottom of the yellow mount.
+    # Change live:  ros2 param set /grasp_planner claw_below_center 0.06
+    "claw_below_center": 0.05, "table_gap": 0.015,
     # How far past the end caps (link_grasp_center) to push, so the bottle sits in the MIDDLE of the fingers
     # instead of being pinched by the caps. Measure on your claw: end caps -> middle of the finger pads.
     # Dec 9: 0.05 stopped short of the bottle; 0.07. Change live: ros2 param set /grasp_planner grasp_depth 0.09
@@ -158,6 +163,13 @@ GRAB_NAMES = {"normal": "normal grab (wrist straight, side grab low on the bottl
               "drop_claw": "drop the claw (wrist tilted down onto the bottle)"}
 
 
+def held_height(p):
+    """How far above the surface the claw's center closes on an upright bottle (normal grab): the middle of the
+    bottle, but never so low that the yellow camera mount under the claw touches the table."""
+    return max(p["grasp_frac_upright"] * p["bottle_length"], p["min_table_clearance"],
+               p.get("claw_below_center", 0.0) + p.get("table_gap", 0.0))
+
+
 def choose_grab(orientation, surface_z, lift, g0, p):
     """-> (grab, wrist_pitch, grasp center height gz, lift for the grasp, extra arm reach).
 
@@ -167,7 +179,7 @@ def choose_grab(orientation, surface_z, lift, g0, p):
     L*sin(-pitch) and pulls it back toward the wrist by L*(1-cos(pitch)), so the lift goes up and the arm reaches
     further by those amounts."""
     if orientation == "upright":
-        gz = max(surface_z + p["grasp_frac_upright"] * p["bottle_length"], surface_z + p["min_table_clearance"])
+        gz = surface_z + held_height(p)
         lift_grasp = lift + (gz - g0[2])
         if lift_grasp >= p["lift_min"]:
             return "normal", 0.0, gz, lift_grasp, 0.0
@@ -178,7 +190,7 @@ def choose_grab(orientation, surface_z, lift, g0, p):
     gz = max(center, surface_z + p["drop_min_z"])
     lift_grasp = lift + (gz - g0[2]) + L * math.sin(-pitch)
     if orientation != "upright" and lift_grasp > p["lift_max"]:
-        gz = surface_z + max(p["bottle_radius"], p["lying_min_clear"])
+        gz = surface_z + max(p["bottle_radius"], p["lying_min_clear"], p["claw_below_center"] + p["table_gap"])
         return "normal", 0.0, gz, lift + (gz - g0[2]), 0.0
     return "drop_claw", pitch, gz, lift_grasp, L * (1 - math.cos(pitch))
 

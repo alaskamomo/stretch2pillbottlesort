@@ -23,7 +23,9 @@ from .world import WORLD_SETTINGS, WorldMemory
 DEMO_SETTINGS = {
     # head pans for the sweep (deg): straight ahead round to the arm side (right) and a bit past it. Nothing behind.
     # Widen it (e.g. add 30, 60, -180) if the bottles can be anywhere.
-    "look_pans_deg": [0.0, -30.0, -60.0, -90.0, -120.0, -150.0],
+    "look_pans_deg": [30.0, 0.0, -30.0, -60.0, -90.0, -120.0, -150.0],
+    # bottles still missing after the table-height sweep: sweep again with the camera tilted down at the floor
+    "floor_tilt": -0.85,
     "close_look_deg": 15.0,        # after a new bottle: look this far either side of that pan, and right at it
     "close_look_radius_m": 0.6,    # ...and take everything within this of it
     "pick_tries": 3,               # grabs per bottle (grasp_server retries inside one PickBottle goal)
@@ -134,6 +136,18 @@ class Demo:
                           f"{orientation_word(it.get('orientation'))}" + (", on the floor" if self.on_floor(it) else ""))
         return new
 
+    def _floor_pass(self, pans, on_new=None):
+        """Same pans, camera tilted down at the floor near the robot. on_new(pan, new) is called for new bottles."""
+        self.note("Checking the floor...")
+        for pan in pans:
+            if self.found() >= self.want_bottles and not self.s["full_sweep"]:
+                return
+            new = self._look_and_take(self.io.look(pan, self.s["floor_tilt"]))
+            if new:
+                self._close_look(pan, new)
+                if on_new:
+                    on_new(pan, new)
+
     def _close_look(self, pan, new):
         """A bottle was just found at this pan: look either side of it and right at it (head tilted down to it),
         since bottles are usually set out near each other."""
@@ -165,6 +179,8 @@ class Demo:
                 self.note(f"Found all {self.want_bottles} bottle(s).")
                 break
         else:
+            if self.found() < self.want_bottles or self.s["full_sweep"]:
+                self._floor_pass(pans)
             n = self.found()
             if n >= self.want_bottles:
                 self.note(f"Found {n} of {self.want_bottles} bottle(s) after the full sweep.")
@@ -290,7 +306,19 @@ class Demo:
             if self.found() < self.want_bottles:
                 self.note(f"{self.found()} of {self.want_bottles} found; looking for the rest...")
         if self.found() < self.want_bottles:
-            self.note(f"Only found {self.found()} of {self.want_bottles} bottle(s) after the full sweep.")
+            def grab_group(_pan, _new):
+                nonlocal k
+                if not self._find_bin():
+                    return
+                group = [b for b in self.sort_far_first() if b not in self.done]
+                self.plan_all(group)
+                for bid in group:
+                    self.done.add(bid)
+                    k += 1
+                    self.fetch(self.mem.get(bid), k)
+            self._floor_pass([self._head_pan_for(a) for a in self.sweep], grab_group)
+        if self.found() < self.want_bottles:
+            self.note(f"Only found {self.found()} of {self.want_bottles} bottle(s) after the table and floor sweeps.")
         else:
             self.note(f"Found all {self.want_bottles} bottle(s).")
         self._find_bin()

@@ -1,3 +1,4 @@
+from pill_bottle_nodes.geometry import held_height
 # T19 offline integration test (no robot or ROS): python3 -m pytest test/test_orientation_grasp.py -v
 #
 # Fake depth points for upright / lying / tilted bottles at different spots and heights go through the same code
@@ -80,7 +81,7 @@ def test_lying_bottle_ends_up_along_the_arm(yaw_deg):
 def test_upright_grip_is_low_on_the_bottle():
     _, seq, ok, _, _, info = pipeline("upright", 0.05, -0.75, 0.75)
     gz = G0[2] + (seq["final"]["lift"] - LIFT)
-    assert ok and gz - info["surface_z"] <= P["bottle_length"] / 2 + 1e-9   # middle of the bottle, not above
+    assert ok and abs(gz - info["surface_z"] - held_height(P)) < 0.015   # the middle, or just high enough for the camera mount
 
 
 @pytest.mark.parametrize("orientation", ["upright", "lying"])

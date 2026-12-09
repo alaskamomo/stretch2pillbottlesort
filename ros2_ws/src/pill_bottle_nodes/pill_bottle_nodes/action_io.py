@@ -53,10 +53,10 @@ class ActionIO:
     def _look(self, goal, timeout_s=60.0):
         return [seen_to_tuple(o) for o in self._call("look", goal, timeout_s, raise_on_abort=True).objects]
 
-    def look(self, pan):
+    def look(self, pan, tilt=0.0):
         from pill_bottle_interfaces.action import Look
         g = Look.Goal()
-        g.pan = float(pan)
+        g.pan, g.tilt = float(pan), float(tilt)
         return [(kind, odom, extra) for kind, odom, _b, extra in self._look(g)]
 
     def look_near(self, target_odom, radius=0.6):

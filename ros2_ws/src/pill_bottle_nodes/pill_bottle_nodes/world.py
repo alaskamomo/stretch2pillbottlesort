@@ -420,7 +420,7 @@ def plan_drop(bin_xyz, rim_z, ext, lift, g0, p, drop_clearance=0.08):
     """Arm over the bin with the bottle's bottom drop_clearance above the rim.
 
     Uses the grasp planner's base moves (turn/drive until the bin is on the arm's side within reach), then:
-    lift so the bottle (held grasp_frac_upright up from its bottom) clears the rim, arm to the bin's center.
+    lift so the bottle (held held_height(p) up from its bottom) clears the rim, arm to the bin's center.
     Returns a PlanGrasp-style dict; lift_clear = travel height over the rim."""
     surface = rim_z + drop_clearance                  # the bottle's bottom ends up here
     plan = plan_grasp(bin_xyz, "upright", surface, 0.0, ext, lift, g0, p)

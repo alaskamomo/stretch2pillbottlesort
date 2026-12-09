@@ -1,3 +1,4 @@
+from pill_bottle_nodes.geometry import held_height
 # T18 / T13 / T12 / T15 tests (no robot, no ROS): python3 -m pytest test/test_world.py -v
 #
 # Unit tests for each piece, then a SIMULATED ROOM: bottles, a bin and obstacles; a robot whose odometry drifts;
@@ -174,7 +175,7 @@ def test_drop_plan_puts_the_bottle_over_the_rim():
     rim = 0.30
     plan = plan_drop((0.02, -0.6, rim), rim, 0.0, lift, g0, P)
     assert plan["next_step"] == "reach"
-    bottom = g0[2] + (plan["lift"] - lift) - P["grasp_frac_upright"] * P["bottle_length"]
+    bottom = g0[2] + (plan["lift"] - lift) - held_height(P)
     assert bottom == pytest.approx(rim + 0.08, abs=1e-6)
     assert plan["arm_grasp"] == pytest.approx(0.3)                    # center of the bin, not past it
 

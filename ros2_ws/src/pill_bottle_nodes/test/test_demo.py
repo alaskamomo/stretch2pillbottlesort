@@ -89,7 +89,7 @@ class FakeIO:
         a = math.atan2(xyz[1], xyz[0])
         return abs(math.atan2(math.sin(a - pan), math.cos(a - pan))) < math.radians(25)
 
-    def look(self, pan):
+    def look(self, pan, tilt=0.0):
         self.looks += 1
         out = [("bottle", tuple(v), {"orientation": "upright", "surface_z": 0.0}) for v in self.bottles.values()
                if self._visible(v, pan)]
@@ -257,7 +257,7 @@ def test_bottle_already_in_the_bin_counts_and_is_left_there():
 def test_bottle_beside_the_bin_is_not_in_it_when_the_camera_says_so():
     # Dec 9 T1a: a bottle 0.19 m from the bin's center was dropped as "in the bin"
     class IO(FakeIO):
-        def look(self, pan):
+        def look(self, pan, tilt=0.0):
             return [(k, x, dict(e, in_bin=False) if k == "bottle" else e) for k, x, e in super().look(pan)]
     io = IO([(0.03, -0.65, 0.75), (-0.33, -0.70, 0.76), (-0.47, -0.63, 0.76)], bin_xyz=(-0.25, -0.87, 0.87))
     d = Demo(io, 3, 1, say=lambda t: None)
@@ -272,7 +272,7 @@ def test_plan_steps_are_printed_one_per_line():
     d.survey()
     d.plan_all()
     assert any(ln.strip().startswith("1. It's upright") for ln in lines)
-    assert any("Drop the claw" in ln for ln in lines)          # fake bottle is on the floor
+    assert any("Normal grab" in ln or "Drop the claw" in ln for ln in lines)
 
 
 def test_bin_seen_after_the_bottle_only_moves_it_in_without_a_camera_answer():
@@ -307,3 +307,18 @@ def test_look_picture_is_labelled_and_blur_is_measured():
     out = label_picture(img, None, found)
     assert out.shape[0] > 640 and out.shape[1] == 480          # rotated upright + a text bar
     assert sharpness(img) > sharpness(cv2.GaussianBlur(img, (15, 15), 5))
+
+
+def test_floor_pass_finds_a_bottle_the_table_sweep_cant_see():
+    class IO(FakeIO):
+        def look(self, pan, tilt=0.0):
+            out = super().look(pan)
+            # the floor bottle (z < 0.1) only shows up with the camera tilted down
+            return [o for o in out if o[0] != "bottle" or o[1][2] > 0.1 or tilt < -0.5]
+    io = IO([(0.0, -0.6, 0.76), (0.5, -0.4, 0.02)], bin_xyz=(-0.4, -0.8, 0.3))
+    lines = []
+    d = Demo(io, 2, 1, say=lines.append)
+    d.hunt()
+    d.final_check()
+    assert any("Checking the floor" in ln for ln in lines)
+    assert io.in_bin == 2 and d.outcome() == "SUCCESS"

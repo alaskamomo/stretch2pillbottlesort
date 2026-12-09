@@ -1,3 +1,4 @@
+from pill_bottle_nodes.geometry import held_height
 # Robot-side code (world_robot.RosIO and the testers) checked without a robot: python3 -m pytest test/
 # If ROS isn't installed (laptop / CI), tiny stand-ins for the ROS modules are loaded so the files can be imported;
 # on the robot the real ones are used. The camera, depth, lidar, tf and moves are faked with known geometry.
@@ -232,7 +233,7 @@ def test_drop_over_the_bin_uses_the_drop_plan():
     assert labels.index("lift over the bin rim") < labels.index("reach over the bin") < labels.index("let go")
     lift = dict(tm.moves[labels.index("lower toward the rim")][1])["joint_lift"]
     # grasp center sits at 0.55 with lift 0.6: bottle bottom = rim + 8 cm
-    assert 0.55 + (lift - 0.6) - P["grasp_frac_upright"] * P["bottle_length"] == pytest.approx(0.38, abs=1e-6)
+    assert 0.55 + (lift - 0.6) - held_height(P) == pytest.approx(0.38, abs=1e-6)
 
 
 def test_drop_drives_and_turns_when_the_bin_is_ahead():

@@ -10,7 +10,7 @@
 #                     too high                     -> "out of range", no grab
 import math
 
-from .geometry import GRAB_NAMES, PLANNER_SETTINGS, choose_grab, plan_grasp, wrap
+from .geometry import held_height, GRAB_NAMES, PLANNER_SETTINGS, choose_grab, plan_grasp, wrap
 
 PLAN_TYPES = GRAB_NAMES
 
@@ -80,7 +80,9 @@ def check_plan(orientation, seq, surface_z, lift, g0, p, tol=0.01):
     above = gz - surface_z
     if abs(gz - want_gz) > tol:
         reasons.append(f"grip {above * 100:.1f} cm above the surface, expected {(want_gz - surface_z) * 100:.1f} cm")
-    if grab == "normal" and above > p["bottle_length"] / 2 + tol:
+    # no higher than the middle of the bottle, or the camera-mount clearance if that's higher (it keeps the yellow
+    # mount under the claw off the table)
+    if grab == "normal" and above > max(p["bottle_length"] / 2, held_height(p)) + tol:
         reasons.append("grip is above the middle of the bottle (would hide the label / slip)")
     if orient == "lying":
         off = abs(wrap(seq["axis_yaw"] - math.pi / 2))

@@ -2,6 +2,7 @@
 # use_target = false: look at head pan `pan` (rad) with the look-around tilt.
 # use_target = true:  look at `target` (odom) and return only what is within `radius` m of it.
 float64 pan
+float64 tilt                     # head tilt (rad) for this look; 0 = look_server's look_tilt (table height)
 bool use_target
 geometry_msgs/Point target
 float64 radius

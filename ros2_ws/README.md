@@ -2,13 +2,13 @@
 
 The demo is built the ROS 2 way: **every job is its own node, and nodes only talk through topics, services and
 actions.** Any node can be started, tested or restarted on its own, and on either machine.
-Diagram: `docs/node_map.html`.
+Diagram of what's running: `ros2 run pill_bottle_nodes node_graph`.
 
 - **Robot**: the hardware, the throttled camera, `motion_node` and `grasp_planner`. For the demo that's all, to save
   battery. The **skill nodes** (`look_server`, `grasp_server`, `navigator`) offer actions and can run on either
   machine; `./run_robot.sh grasp` runs them on the robot instead.
 - **Laptop**: **perception only** (YOLO, depth to x/y/z, claw vision, orientation, label OCR). It reads the
-  throttled camera topics from Prof. Martinson's `synchronized_throttle` (`synchronized_throttle_node`, `/camera_throttled/...`).
+  throttled camera topics from `synchronized_throttle` (`synchronized_throttle_node`, `/camera_throttled/...`).
 - **Mission / testers** (`demo_run`, `task_manager`, `test_*`): action clients. They decide what to do next and ask
   the skill nodes to do it. Run them on the robot (ssh) or the laptop; they work the same.
 
@@ -20,7 +20,7 @@ Diagram: `docs/node_map.html`.
 | `pill_bottle_nodes` | The nodes, the mission, the testers, and `robot.launch.py` / `laptop.launch.py` |
 | `bottle_tracking` | T1–T3 testers (detector with memory, head tracking, head search, approach planner) |
 | `pill_bottle_cpp` | C++ `rgbd_throttle` (opt-in: delete its `COLCON_IGNORE` to build it; see its README) |
-| `prof_synchronized_throttle_fix/` | Prof. Martinson's `synchronized_throttle` with the `bad_weak_ptr` crash fixed (copy it onto the robot's package; see its README) |
+| `throttle_backup/` | Backup build of `synchronized_throttle`, only if the installed one doesn't run (see its README) |
 
 ## Nodes
 
@@ -133,9 +133,8 @@ ros2 run pill_bottle_nodes check_camera          # 60 s; --seconds 180 longer; -
 ```
 
 It checks the camera is on USB, runs it for 60 s the way `robot.launch.py` does, then tests the throttles in order:
-Prof. Martinson's `synchronized_throttle_node` (remapped to the aligned depth), then our C++ `rgbd_throttle` if
-it's built, then ours in Python (`camera_throttle`). His crashes with `bad_weak_ptr` until you install the fix in
-`ros2_ws/prof_synchronized_throttle_fix/` (README there: 3 copies and a rebuild).
+`synchronized_throttle_node` (remapped to the aligned depth), then our C++ `rgbd_throttle` if it's built, then
+ours in Python (`camera_throttle`). Backup build of `synchronized_throttle`: `ros2_ws/throttle_backup/`.
 The one that works is saved, and `robot.launch.py` (default `throttle:=auto`) uses it. PASS = start
 `robot.launch.py`. FAIL = it says why and what to try: charger in square mode, power cycle and reseat the head
 camera cable, `head_camera:=low`, `claw:=false`. `scripts/run_robot.sh <mode> --check` runs it first for you.
@@ -155,10 +154,9 @@ ros2 launch pill_bottle_nodes laptop.launch.py stage:=distance      # then the t
 
 ## Camera topics
 
-Prof. Martinson's `synchronized_throttle_node` crashes at start on this robot (`std::bad_weak_ptr`, a bug in that
-node). Until it's fixed, `robot.launch.py` starts our stand-in, `camera_throttle`, which publishes the same
-`/camera_throttled/...` topics (2 matched sets a second; `throttle_rate_hz:=` to change). `throttle:=prof` tries
-his again.
+`robot.launch.py` uses whichever throttle `check_camera` last found working (`throttle:=auto`). All of them
+publish the same `/camera_throttled/...` topics (2 matched sets a second; `throttle_rate_hz:=` to change).
+`throttle:=sync` = `synchronized_throttle_node`, `cpp` = `rgbd_throttle`, `ours` = `camera_throttle`.
 
 All in `pill_bottle_nodes/topics.py`. Check the real names once on the robot: `ros2 topic list | grep throttled`.
 The code expects `/camera_throttled/color/image_raw`, `/camera_throttled/aligned_depth_to_color/image_raw` and
@@ -296,7 +294,6 @@ To see what the cameras see, on the laptop: `ros2 run rqt_image_view rqt_image_v
 
 ## Label reading (T16) and orientation model (T17)
 
-Tickets with the state machine and test plans: `docs/tickets/T16_label_reading.md`, `docs/tickets/T17_orientation_model.md`.
 
 ```bash
 pip3 install google-genai easyocr "numpy<2"         # then check numpy is still 1.x

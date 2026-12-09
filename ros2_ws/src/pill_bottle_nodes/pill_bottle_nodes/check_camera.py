@@ -1,7 +1,7 @@
 # check_camera (run ON THE ROBOT before any test, with robot.launch.py stopped):
 #   1. Is the head D435i on USB?
 #   2. Start it the way robot.launch.py does (head_camera.launch.py, light) and watch color + aligned depth.
-#   3. Throttle: try Prof. Martinson's synchronized_throttle_node first; if it crashes or publishes nothing on
+#   3. Throttle: try synchronized_throttle_node first; if it exits or publishes nothing on
 #      /camera_throttled/..., try our C++ rgbd_throttle (pill_bottle_cpp, if built), then ours in Python
 #      (camera_throttle). Saves the one that worked to ~/.config/pill_bottle/throttle,
 #      which robot.launch.py (throttle:=auto, the default) then uses.
@@ -160,16 +160,16 @@ def try_throttle(w, label, cmd, seconds=12.0):
     return True, f"{label} works: {rate(got['color']):.1f} sets/s on {topics.HEAD_NS}/..."
 
 
-PROF_REMAP = [("/camera/depth/image_rect_raw", topics.RAW_HEAD_DEPTH),
+SYNC_REMAP = [("/camera/depth/image_rect_raw", topics.RAW_HEAD_DEPTH),
               ("/camera/depth/camera_info", "/camera/aligned_depth_to_color/camera_info"),
               ("/camera_throttled/depth/image_rect_raw", topics.HEAD_DEPTH),
               ("/camera_throttled/depth/camera_info", f"{topics.HEAD_NS}/aligned_depth_to_color/camera_info")]
 
 
-def prof_args(rate_hz=2.0):
-    """The prof's node reads/writes /.../depth/...; remap it to the aligned depth (same as robot.launch.py)."""
+def sync_args(rate_hz=2.0):
+    """synchronized_throttle reads/writes /.../depth/...; remap it to the aligned depth (same as robot.launch.py)."""
     out = ["--ros-args"]
-    for a, b in PROF_REMAP:
+    for a, b in SYNC_REMAP:
         out += ["-r", f"{a}:={b}"]
     return out + ["-p", f"rate_hz:={rate_hz}"]
 
@@ -221,12 +221,12 @@ def main(argv=None):
             print("3. Camera throttle")
             choice, notes = None, []
             if package_has("synchronized_throttle", "synchronized_throttle_node"):
-                ok, note = try_throttle(w, "prof", ["ros2", "run", "synchronized_throttle",
-                                                    "synchronized_throttle_node"] + prof_args())
+                ok, note = try_throttle(w, "sync", ["ros2", "run", "synchronized_throttle",
+                                                    "synchronized_throttle_node"] + sync_args())
                 notes.append(note)
-                choice = "prof" if ok else None
+                choice = "sync" if ok else None
             else:
-                notes.append("prof's synchronized_throttle isn't installed")
+                notes.append("synchronized_throttle isn't installed")
             if choice is None and package_has("pill_bottle_cpp", "rgbd_throttle"):
                 ok, note = try_throttle(w, "cpp", ["ros2", "run", "pill_bottle_cpp", "rgbd_throttle"])
                 notes.append(note)

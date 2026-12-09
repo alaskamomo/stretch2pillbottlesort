@@ -1,11 +1,9 @@
-// rgbd_throttle (C++, runs ON THE ROBOT): same job as Prof. Martinson's synchronized_throttle_node and our Python
+// rgbd_throttle (C++, runs ON THE ROBOT): same job as synchronized_throttle_node and our Python
 // camera_throttle, in C++ so it costs the robot less CPU.
 //   subscribes /camera/color/image_raw, /camera/aligned_depth_to_color/image_raw, /camera/color/camera_info
 //              (paired by time stamp, approximate time)
 //   publishes  /camera_throttled/color/image_raw, /camera_throttled/aligned_depth_to_color/image_raw,
 //              /camera_throttled/color/camera_info   at rate_hz matched sets a second, messages passed on unchanged
-// The prof's node crashed with std::bad_weak_ptr because it called shared_from_this() in its constructor. This one
-// never does: message_filters gets the raw `this` pointer, and the callback is bound to `this`.
 //   ros2 run pill_bottle_cpp rgbd_throttle --ros-args -p rate_hz:=2.0
 #include <chrono>
 #include <functional>

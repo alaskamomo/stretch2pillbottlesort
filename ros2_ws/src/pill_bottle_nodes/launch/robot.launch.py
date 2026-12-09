@@ -1,8 +1,8 @@
 # ON THE ROBOT (ssh). Hardware, the throttled camera, and the skill nodes. No YOLO / OCR here (that's the laptop).
 #   hardware:  Stretch driver (odom -> base_link tf), head D435i (aligned depth), lidar (/scan), gripper_camera
 #   camera:    head_camera.launch.py (light by default), then a throttle -> /camera_throttled/...:
-#              Prof. Martinson's synchronized_throttle_node if `ros2 run pill_bottle_nodes check_camera` found it working,
-#              otherwise ours (camera_throttle). It crashed with bad_weak_ptr on this robot on Dec 2.
+#              synchronized_throttle_node if `ros2 run pill_bottle_nodes check_camera` found it working,
+#              otherwise rgbd_throttle (C++) or camera_throttle (Python).
 #   control:   motion_node (the only node that moves the robot), grasp_planner (service)
 #   skills:    look_server, grasp_server (+ navigator when base_moves:=all). skills:=false leaves them to the laptop
 #              (laptop.launch.py stage:=demo starts them there, to save the robot's battery and CPU)
@@ -30,9 +30,9 @@ def _on(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
 
 
-# Prof. Martinson's rgbd_synchronizer reads /camera/depth/... and writes /camera_throttled/depth/...; point it at
+# synchronized_throttle's rgbd_synchronizer reads /camera/depth/... and writes /camera_throttled/depth/...; point it at
 # the ALIGNED depth and name its output the way our nodes read it (topics.py). Same list as check_camera.
-PROF_REMAP = [
+SYNC_REMAP = [
     ("/camera/depth/image_rect_raw", "/camera/aligned_depth_to_color/image_raw"),
     ("/camera/depth/camera_info", "/camera/aligned_depth_to_color/camera_info"),
     ("/camera_throttled/depth/image_rect_raw", "/camera_throttled/aligned_depth_to_color/image_raw"),
@@ -54,13 +54,13 @@ THROTTLE_CHOICE = os.path.expanduser("~/.config/pill_bottle/throttle")   # writt
 
 
 def _throttle_choice(value):
-    """auto = what the last check_camera run found working (prof's if it worked, else ours); ours if never run."""
+    """auto = what the last check_camera run found working (synchronized_throttle if it worked, else ours); ours if never run."""
     if value != "auto":
         return value
     try:
         with open(THROTTLE_CHOICE) as f:
             choice = f.read().strip()
-        return choice if choice in ("prof", "ours", "cpp") else "ours"
+        return choice if choice in ("sync", "ours", "cpp") else "ours"
     except OSError:
         return "ours"
 
@@ -89,15 +89,15 @@ def _setup(context):
             throttle = "ours"
     if throttle in ("ours", "true", "1", "yes"):
         out.append(_node("camera_throttle", rate_hz=float(arg("throttle_rate_hz"))))
-    elif throttle == "prof":
+    elif throttle == "sync":
         exe = arg("throttle_exe")
         try:
             lib = os.path.join(get_package_prefix("synchronized_throttle"), "lib", "synchronized_throttle")
         except PackageNotFoundError:
             lib = None
         if lib and os.path.exists(os.path.join(lib, exe)):
-            # rate_hz only matters with the fixed version (prof_synchronized_throttle_fix); the original ignores it
-            out.append(Node(package="synchronized_throttle", executable=exe, output="screen", remappings=PROF_REMAP,
+            # rate_hz is used by the throttle_backup build
+            out.append(Node(package="synchronized_throttle", executable=exe, output="screen", remappings=SYNC_REMAP,
                             parameters=[{"rate_hz": float(arg("throttle_rate_hz"))}]))
         else:
             found = sorted(os.listdir(lib)) if lib and os.path.isdir(lib) else []
@@ -134,9 +134,9 @@ def generate_launch_description():
         DeclareLaunchArgument("claw_rate_hz", default_value="3.0",
                               description="claw frames a second (the laptop's gripper_vision uses 2)"),
         DeclareLaunchArgument("throttle", default_value="auto",
-                              description="auto = whichever check_camera last found working (prof's first, else "
+                              description="auto = whichever check_camera last found working (synchronized_throttle first, else "
                                           "ours); ours = pill_bottle_nodes camera_throttle; cpp = pill_bottle_cpp "
-                                          "rgbd_throttle; prof = synchronized_throttle; false = none"),
+                                          "rgbd_throttle; sync = synchronized_throttle; false = none"),
         DeclareLaunchArgument("throttle_rate_hz", default_value="2.0",
                               description="matched color+depth sets sent per second (camera_throttle)"),
         DeclareLaunchArgument("throttle_exe", default_value="synchronized_throttle_node",

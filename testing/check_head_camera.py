@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Same as `ros2 run pill_bottle_nodes check_camera` (kept so the old command still works).
-Checks the head camera, then tries Prof. Martinson's throttle and falls back to ours. Run on the robot."""
+Checks the head camera, then tries synchronized_throttle and falls back to ours. Run on the robot."""
 import sys
 
 try:

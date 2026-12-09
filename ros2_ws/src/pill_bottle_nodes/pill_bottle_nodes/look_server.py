@@ -89,14 +89,14 @@ class LookServer(SkillServer):
         super().__init__("look_server")
         self.serve("look", Look, self.look)
         self.serve("count_bin", CountBin, self.count_bin)
-        self.declare_parameter("save_pictures", True)
-        self.declare_parameter("sharp_min", 40.0)        # Laplacian variance below this = blurry, try another frame
+        self.node.declare_parameter("save_pictures", True)
+        self.node.declare_parameter("sharp_min", 40.0)        # Laplacian variance below this = blurry, try another frame
         self.pic_dir = os.path.expanduser(os.path.join("~/pill_tests/pictures", time.strftime("%Y%m%d")))
 
     def save_picture(self, found, det, pan):
         """A labelled head-camera picture of a look that found something. Waits for a sharp frame (the head
         has stopped), up to 3 tries, and keeps the sharpest. ~/pill_tests/pictures/<date>/<time>_<what>.jpg"""
-        if not self.get_parameter("save_pictures").value:
+        if not self.node.get_parameter("save_pictures").value:
             return
         import cv2
         from .common import image_to_numpy
@@ -110,7 +110,7 @@ class LookServer(SkillServer):
             sh = sharpness(img)
             if sh > best_s:
                 best, best_s = img, sh
-            if sh >= float(self.get_parameter("sharp_min").value):
+            if sh >= float(self.node.get_parameter("sharp_min").value):
                 break
             t = time.time()
         if best is None:
@@ -119,7 +119,7 @@ class LookServer(SkillServer):
         os.makedirs(self.pic_dir, exist_ok=True)
         path = os.path.join(self.pic_dir, f"{time.strftime('%H%M%S')}_pan{math.degrees(pan):+.0f}_{what}.jpg")
         cv2.imwrite(path, label_picture(best, det, found, self.io.s.get("rotate", "cw")))
-        self.say(f"   picture: {path}" + ("" if best_s >= float(self.get_parameter("sharp_min").value) else " (a bit blurry)"))
+        self.say(f"   picture: {path}" + ("" if best_s >= float(self.node.get_parameter("sharp_min").value) else " (a bit blurry)"))
 
     def look(self, g):
         kinds = tuple(g.kinds) or ("bottle", "bin")

@@ -1,6 +1,6 @@
 # topics.py: every camera topic name in one place.
 #
-# The head camera driver runs on the robot. Prof. Martinson's synchronized_throttle package (synchronized_throttle_node,
+# The head camera driver runs on the robot. The synchronized_throttle package (synchronized_throttle_node,
 # installed on the robot) republishes color + depth + camera_info, matched in time and at a lower rate, under
 # /camera_throttled/. Everything that USES the head camera reads those, so the laptop never pulls the full stream.
 #

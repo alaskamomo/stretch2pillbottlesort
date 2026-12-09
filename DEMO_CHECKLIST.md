@@ -6,7 +6,7 @@ Robot (ssh), and laptop (same commands):
 cd ~/stretch2pillbottlesort && git pull
 cd ~/ament_ws && colcon build && source install/setup.bash
 ```
-Robot only, optional: install the fixed prof throttle (`ros2_ws/prof_synchronized_throttle_fix/README.md`).
+Robot only, if `check_camera` can't run `synchronized_throttle`: see `ros2_ws/throttle_backup/README.md`.
 Laptop: the YOLO model must be at `~/pill_bottle_robot/final_pill_bottle.pt` (copy `models/best_v11.pt` there if it isn't).
 
 ## Every time

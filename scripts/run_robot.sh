@@ -8,7 +8,7 @@
 #   ./run_robot.sh t2               bottle_tracking T2 sweep: driver in navigation mode, no skill nodes
 #   ./run_robot.sh full             everything (lidar on); base moves still paused
 #   ./run_robot.sh grasp --check    first check the head camera (60 s) and pick the throttle that works
-#                                   (Prof. Martinson's if it runs, else ours); stop if the camera fails
+#                                   (synchronized_throttle if it runs, else ours); stop if the camera fails
 #   ./run_robot.sh grasp -- head_camera:=low   anything after -- goes to robot.launch.py
 # Ctrl+C stops it. Run ./run_laptop.sh on the laptop once this says the nodes are up.
 source /opt/ros/humble/setup.bash

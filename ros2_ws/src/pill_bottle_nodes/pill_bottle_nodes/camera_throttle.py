@@ -1,5 +1,5 @@
-# camera_throttle node (runs ON THE ROBOT): a stand-in for Prof. Martinson's synchronized_throttle_node, which
-# crashes at start on this robot (std::bad_weak_ptr). Same job, same output topics:
+# camera_throttle node (runs ON THE ROBOT): Python fallback for synchronized_throttle_node. Same job, same output
+# topics:
 #   subscribes /camera/color/image_raw, /camera/aligned_depth_to_color/image_raw, /camera/color/camera_info
 #              (paired by time stamp)
 #   publishes  /camera_throttled/color/image_raw, /camera_throttled/aligned_depth_to_color/image_raw,

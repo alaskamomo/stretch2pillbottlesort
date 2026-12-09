@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>synchronized_throttle</name>
+  <version>0.0.0</version>
+  <description>The synchronized_throttle package</description>
+
+  <!-- Required -->
+  <maintainer email="emartinso@todo.todo">emartinso</maintainer>
+  
+  <license>TODO</license>
+
+  <!-- Build system -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- Dependencies -->
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>image_transport</depend>
+  <depend>message_filters</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
+

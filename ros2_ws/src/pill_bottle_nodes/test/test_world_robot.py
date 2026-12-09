@@ -446,8 +446,18 @@ def test_turn_only_drop_gives_up_when_the_bin_is_far():
     tm = MovingTM(c)
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
-    assert not io.drop({"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30})
+    assert not io.drop({"id": "bin", "xyz": (0.0, -2.8, 0.0), "rim_z": 0.30})     # past the 1.5 m it may drive
     assert not any("translate_mobile_base" in m[1] for m in tm.moves)
+
+
+def test_turn_only_drop_drives_up_to_a_far_bin_and_stops_short_of_it():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None
+    io.drop({"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30})
+    drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert drives and sum(drives) <= 1.8 - 0.45 + 1e-6        # drove toward it, never closer than the stand-off
 
 
 def test_every_look_clears_the_arm_out_of_the_camera_view():
@@ -520,3 +530,45 @@ def test_bottle_just_out_of_reach_drives_up_and_replans():
     assert plan is not None
     drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
     assert drives == [pytest.approx(0.15)]
+
+
+def test_reacquire_never_takes_another_known_bottle():
+    io = wr.RosIO(FakeTM(FakeClient(cam_matrix())), {"look_settle_s": 0.0})
+    io.avoid = [(0.25, -0.6)]
+    assert io.is_other_bottle((0.24, -0.6), (0.0, -0.6))        # that's the other bottle
+    assert not io.is_other_bottle((0.05, -0.6), (0.0, -0.6))    # this one, a bit off
+    io.avoid = []
+    assert not io.is_other_bottle((0.24, -0.6), (0.0, -0.6))
+
+
+def test_avoid_list_rides_in_the_item_id():
+    import json
+    item_id, _, avoid = ("bottle_1|" + json.dumps([[0.25, -0.6]])).partition("|")
+    assert item_id == "bottle_1" and [tuple(a) for a in json.loads(avoid)] == [(0.25, -0.6)]
+
+
+def test_weak_detection_of_a_knocked_over_bottle_is_kept_but_junk_is_not():
+    # Dec 9: knocked-over bottles score lower and were ignored
+    io, c, _ = make_io()
+    depth, box = render(cylinder((1.2, 0.0, 0.02), (0, 1, 0)), c.T_base_cam)
+    found = io.locate(frame_msg([det("pill_bottle", box, conf=0.30)]), depth_msg(depth), SimpleNamespace(k=K))
+    assert len(found) == 1 and found[0][3]["orientation"] == "lying"
+    rng = np.random.default_rng(2)          # something 30 cm long called a bottle at 0.30: dropped
+    junk = np.column_stack([rng.uniform(1.0, 1.3, 20000), rng.uniform(-0.15, 0.15, 20000), rng.uniform(0, 0.03, 20000)])
+    depth2, box2 = render(junk, c.T_base_cam)
+    assert io.locate(frame_msg([det("pill_bottle", box2, conf=0.30)]), depth_msg(depth2), SimpleNamespace(k=K)) == []
+
+
+@pytest.mark.parametrize("orientation,axis,z", [("upright", (0, 0, 1), 0.74), ("lying", (0, 1, 0), 0.72)])
+def test_orientation_on_a_table_with_depth_only_on_cap_and_label(orientation, axis, z):
+    """Whole pipeline: a 0.70 m table, the amber bottle's depth only from its cap/label part (upper 60 %)."""
+    io, c, _ = make_io()
+    pts = cylinder((1.0, 0.0, z), axis)
+    if orientation == "upright":
+        pts = pts[pts[:, 2] > 0.70 + 0.03]                   # see-through amber body near the bottom: no depth
+    rng = np.random.default_rng(3)
+    table = np.column_stack([rng.uniform(0.6, 1.4, 60000), rng.uniform(-0.4, 0.4, 60000), np.full(60000, 0.70)])
+    depth_b, box = render(pts, c.T_base_cam)
+    depth_t, _ = render(np.vstack([pts, table]), c.T_base_cam)
+    found = io.locate(frame_msg([det("pill_bottle", box)]), depth_msg(depth_t), SimpleNamespace(k=K))
+    assert len(found) == 1 and found[0][3]["orientation"] == orientation, found[0][3]

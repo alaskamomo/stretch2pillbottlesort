@@ -21,13 +21,25 @@ class GraspServer(SkillServer):
         self.serve("drop", DropInBin, self.drop)
 
     def pick(self, g):
+        # item_id may carry the OTHER bottles' spots: "bottle_1|[[x, y], ...]" (odom), so it never grabs one of those
+        item_id, _, avoid = (g.item_id or "bottle").partition("|")
+        try:
+            self.io.avoid = [tuple(a) for a in json.loads(avoid)] if avoid else []
+        except ValueError:
+            self.io.avoid = []
+        try:
+            return self._pick(g, item_id)
+        finally:
+            self.io.avoid = []
+
+    def _pick(self, g, item_id):
         if g.use_target:
-            item = {"id": g.item_id or "bottle", "xyz": xyz(g.target)}
+            item = {"id": item_id, "xyz": xyz(g.target)}
         else:
             st = self.tm.c.wait_for("state", 8.0)
             if st is None:
                 raise RuntimeError("no /pill_bottle/state: no bottle in view (or bottle_localizer isn't running)")
-            item = {"id": g.item_id or "bottle", "state": st}
+            item = {"id": item_id, "state": st}
         r = pick(self.io, self.tm, item, stop_after=g.stop_after, read_label=g.read_label,
                  place_back=g.place_back, attempts=g.attempts, hold_test_s=g.hold_test_s)
         res = PickBottle.Result()

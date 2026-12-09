@@ -43,7 +43,7 @@ def near_target(io, target, radius, kinds, pans=(0.0, 0.3, -0.3)):
         io.look_at_base((r * math.cos(ang), r * math.sin(ang), target[2]))
         for i in range(3):
             det, depth, info = io.frame(settle=i == 0)
-            seen = [x for x in io.locate(det, depth, info, kinds=kinds)
+            seen = [x for x in io.locate(det, depth, info, kinds=kinds, conf=io._param("target_det_conf"))
                     if math.hypot(x[1][0] - rel[0], x[1][1] - rel[1]) <= radius]
             if seen:
                 return seen

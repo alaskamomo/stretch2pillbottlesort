@@ -128,7 +128,9 @@ class ActionIO:
         from pill_bottle_interfaces.action import PickBottle
         self._ok_to(f"pick up {item['id']}")
         g = PickBottle.Goal()
-        g.use_target, g.target, g.item_id = True, point(item["xyz"]), str(item["id"])
+        avoid = [[round(p[0], 3), round(p[1], 3)] for p in item.get("avoid", [])]
+        g.use_target, g.target = True, point(item["xyz"])
+        g.item_id = str(item["id"]) + ("|" + json.dumps(avoid) if avoid else "")
         g.read_label = bool(self.p.get("read_label", True))
         g.attempts = int(attempts)
         r = self._call("pick", g, 900.0)

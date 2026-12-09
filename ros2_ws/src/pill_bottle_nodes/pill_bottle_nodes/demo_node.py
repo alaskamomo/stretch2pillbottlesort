@@ -228,7 +228,7 @@ def _t2(tm, st, io):
         if trial > 1:
             reset_pose(tm, st)
         st.start(f"T2_{cond}")
-        demo = Demo(io, n, bins, {**tm.p, "full_sweep": True}, st.say)
+        demo = Demo(io, n, bins, tm.p, st.say)     # head only: the base never moves in T2
         t0 = time.time()
         c = demo.survey()
         for line in demo.coordinates():

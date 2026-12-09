@@ -37,8 +37,9 @@ ROBOT_WORLD_SETTINGS = {
                                    # (never under it) and below the head camera's line of sight
     "look_lift_above": 0.95,       # ...only when the lift is above this (the "hold it up to the camera" pose)
     "floor_turn_rad": 0.6,         # floor looks more than this far to the side: turn the base and look past the front
-    "drive_up_max_m": 0.40,        # turn-only mode: a bottle or the bin just out of the arm's reach -> turn to face it,
-                                   # drive up this far at most (in total), then replan. 0 = never drive
+    "drive_up_max_m": 1.50,        # a bottle or the bin out of the arm's reach -> turn to face it, drive up (up to this
+                                   # much per bottle), then replan. Big on purpose: where the robot starts shouldn't
+                                   # matter (Dec 9: 0.40 + the start back-up = "out of reach"). 0 = never drive
     "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear
                                    # of the table           # all = turn and drive for a grab/drop; rotate = turn in place only (the demo);
                                    # none = never. A bottle it can't reach is reported, not driven to.
@@ -50,6 +51,11 @@ ROBOT_WORLD_SETTINGS = {
     # Upright vs knocked over: how high the bottle's TOP is over the table right under it. Upright ~8 cm, knocked
     # over ~4 cm (one bottle diameter). Each look prints "top N cm". If yours differ, set the cut-offs halfway:
     #   ros2 param set /look_server upright_top_min_m 0.06     (and /grasp_server, which looks again before a grab)
+    "bottle_det_conf": 0.25,       # bottles in ANY look: a knocked-over bottle scores lower than an upright one.
+                                   # Below det_conf it must also be bottle-sized:
+    "bottle_max_size_m": 0.14,     # ...no side of its depth points longer than this
+    "target_det_conf": 0.25,       # looking right at a remembered bottle: accept weaker detections (a knocked-over
+                                   # bottle scores lower than an upright one)
     "upright_top_min_m": 0.057,
     "lying_top_max_m": 0.050,          # a bottle this close to the bin's center (x, y) is inside it
     "drop_wait_s": 1.0,
@@ -66,6 +72,7 @@ class RosIO:
         self.p = tm.p
         self.s = dict(ROBOT_WORLD_SETTINGS, **(s or {}))
         self.path = []                 # odom (x, y) after every base move, for the map picture
+        self.avoid = []                # odom (x, y) of the OTHER bottles while picking one: never grab those instead
 
     def say(self, text):
         self.tm.say(text)
@@ -119,7 +126,7 @@ class RosIO:
         info = self.c.latest("camera_info")
         return det, depth, info
 
-    def locate(self, det, depth_msg, info, kinds=("bottle", "bin"), min_range=None):
+    def locate(self, det, depth_msg, info, kinds=("bottle", "bin"), min_range=None, conf=None):
         """[(kind, xyz_base, xyz_odom, extra)] for every bottle/bin box with enough depth points."""
         if det is None or depth_msg is None or info is None:
             return []
@@ -143,7 +150,10 @@ class RosIO:
         out = []
         for d in det.detections:
             kind = names.get(d.name)
-            if kind not in kinds or d.confidence < self.s["det_conf"]:
+            need = self.s["det_conf"] if conf is None else conf
+            if kind == "bottle":                  # knocked-over bottles score lower than upright ones (Dec 9: ignored)
+                need = min(need, self._param("bottle_det_conf"))
+            if kind not in kinds or d.confidence < need:
                 continue
             band = 0.06 if kind == "bottle" else 0.30
             pts = box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=band)
@@ -151,6 +161,11 @@ class RosIO:
                 continue
             near = float(np.median(pts[:, 2]))                     # camera depth of the object (before _tp)
             pts = _tp(T_base_cam, pts)
+            if kind == "bottle" and d.confidence < self.s["det_conf"]:
+                # a weaker detection only counts if it's bottle-sized (not a cup, a cable, a shadow on the table)
+                ext = np.percentile(pts, 95, axis=0) - np.percentile(pts, 5, axis=0)
+                if max(ext) > self.s["bottle_max_size_m"] or max(ext[:2]) < 0.02:
+                    continue
             extra = {"confidence": round(float(d.confidence), 2)}
             if kind == "bottle":
                 strip = surface_strip_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, near)
@@ -252,7 +267,7 @@ class RosIO:
 
     def translate(self, m):
         self.before_drive()
-        self.tm.move(f"drive {m:+.2f} m", translate_mobile_base=max(-0.5, min(0.5, m)))
+        self.tm.move(f"drive {m:+.2f} m", translate_mobile_base=m)   # tm.move splits long drives into safe steps
         self._mark()
 
     def _mark(self):
@@ -274,12 +289,19 @@ class RosIO:
             self.look_at_base((r * math.cos(ang), r * math.sin(ang), target_odom[2]))
             for _ in range(3):
                 det, depth, info = self.frame(settle=_ == 0)
-                seen = [x for x in self.locate(det, depth, info, kinds=("bottle",))
-                        if math.hypot(x[1][0] - rel[0], x[1][1] - rel[1]) <= self.s["reacquire_m"]]
+                seen = [x for x in self.locate(det, depth, info, kinds=("bottle",), conf=self._param("target_det_conf"))
+                        if math.hypot(x[1][0] - rel[0], x[1][1] - rel[1]) <= self.s["reacquire_m"]
+                        and not self.is_other_bottle(x[2], target_odom)]
                 if seen:
                     kind, xyz, odom, extra = min(seen, key=lambda x: math.hypot(x[1][0] - rel[0], x[1][1] - rel[1]))
                     return make_state(xyz, extra)
         return None
+
+    def is_other_bottle(self, odom_xy, target_odom):
+        """Closer to one of the OTHER known bottles than to the one being picked? Then it's that one (Dec 9: the
+        knocked-over bottle wasn't detected up close and it grabbed the upright one next to it instead)."""
+        d = math.hypot(odom_xy[0] - target_odom[0], odom_xy[1] - target_odom[1])
+        return any(math.hypot(odom_xy[0] - a[0], odom_xy[1] - a[1]) < d for a in self.avoid)
 
     def to_odom(self, st):
         T = self.c.matrix("odom", "base_link")

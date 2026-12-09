@@ -30,7 +30,7 @@ def test_turn_only_turns_then_reaches_without_driving():
 
 
 def test_turn_only_out_of_reach_says_how_far_it_would_move_up():
-    s = seq((1.6, 0.0, 0.05))
+    s = seq((2.6, 0.0, 0.05))                 # past the 1.5 m it may drive up
     assert not s["ok"]
     f = s["final"]
     assert f["next_step"] == "drive_base" and f["base_translate"] > 0.5
@@ -132,7 +132,8 @@ def test_survey_finds_each_bottle_then_the_bin_and_orders_far_first():
     c = d.survey()
     assert c["bottles_seen"] == 3 and c["bin_seen"] == 1 and c["bottles_ok"] and c["bin_ok"]
     text = "\n".join(lines)
-    assert text.index("Bottle 1 of 3") < text.index("Bottle 2 of 3") < text.index("Bottle 3 of 3") < text.index("Bin at")
+    # Dec 9 order: the bin first, then the bottles
+    assert text.index("Bin at") < text.index("Bottle 1 of 3") < text.index("Bottle 2 of 3") < text.index("Bottle 3 of 3")
     far = [d.mem.get(i)["xyz"] for i in d.order]
     dist = [math.hypot(x - 0.0, y + 1.0) for x, y, _ in far]
     assert dist == sorted(dist, reverse=True)
@@ -335,7 +336,7 @@ def test_two_bottles_side_by_side_are_two_bottles():
 def test_bin_out_of_range_stops_before_grabbing():
     class IO(FakeIO):
         def bin_reach(self, b):
-            return False, 0.75, ""          # well past the 0.40 m it may drive up
+            return False, 1.9, ""           # past the 1.5 m it may drive up
     io = IO([(0.0, -0.6, 0.76)], bin_xyz=(1.2, -0.2, 0.3))
     lines = []
     d = Demo(io, 1, 1, say=lines.append)
@@ -532,3 +533,53 @@ def test_bottle_knocked_off_the_table_is_looked_for_on_the_floor_under_it():
     d._take("bottle", (0.7, -0.4, 0.76), {"orientation": "upright"})
     assert d.relocate(d.bottles()[0])
     assert io.near_calls == [0.76, 0.03]
+
+
+
+def test_bin_farther_off_is_driven_to_not_called_out_of_range():
+    # Dec 9: started 20 cm farther back -> "out of reach". Where it starts shouldn't matter.
+    class IO(FakeIO):
+        def bin_reach(self, b):
+            return False, 0.75, ""
+    io = IO([(0.0, -0.6, 0.76)], bin_xyz=(1.2, -0.2, 0.3))
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.hunt()
+    assert io.picked == ["b0"] and not any("OUT OF RANGE" in ln for ln in lines)
+
+
+def test_pick_is_told_where_the_other_bottles_are():
+    # Dec 9: it went for the knocked-over bottle and grabbed the upright one next to it
+    class IO(BinIO):
+        def pick(self, item, attempts=0):
+            self.avoid_seen = getattr(self, "avoid_seen", []) + [(item["id"], list(item.get("avoid", [])))]
+            return super().pick(item, attempts)
+    io = IO([(0.0, -0.6, 0.76), (0.25, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    d = Demo(io, 2, 1, say=lambda t: None)
+    d.hunt()
+    first_id, first_avoid = io.avoid_seen[0]
+    assert len(first_avoid) == 1                       # the other bottle, still out
+    assert io.avoid_seen[1][1] == []                   # the first one is in the bin now: nothing to avoid
+
+
+
+def test_t2_order_bin_then_inside_then_out_and_no_floor_once_all_found():
+    # Dec 9 T2: two bottles side by side in the bin were called a false positive; the floor was checked anyway
+    class IO(FakeIO):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.tilts = []
+
+        def look(self, pan, tilt=0.0):
+            self.tilts.append(tilt)
+            return [(k, x, dict(e, in_bin=False) if k == "bottle" else e) for k, x, e in super().look(pan)]
+    io = IO([(0.10, -0.80, 0.80), (0.14, -0.77, 0.80), (0.5, -0.6, 0.76)], bin_xyz=(0.11, -0.78, 0.87))
+    io.in_bin = 2                    # the head camera counts both, even where their spots merge
+    lines = []
+    d = Demo(io, 3, 1, say=lines.append)
+    c = d.survey()
+    assert c["bottles_already_in_bin"] == 2 and c["bottles_out"] == 1 and c["extra_bottles"] == 0 and c["bottles_ok"]
+    text = "\n".join(lines)
+    assert text.index("Bin at") < text.index("Checked the bin") < text.index("Bottle 3 of 3")
+    assert "Checking the floor" not in text and all(t == 0.0 for t in io.tilts)
+    assert not getattr(io, "backed", None) and not getattr(io, "drove", None)   # T2: the base never moves

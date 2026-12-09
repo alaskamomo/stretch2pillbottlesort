@@ -1,0 +1,239 @@
+# The Friday demo logic (demo.py), the turn-only planner, the accuracy tracker and the node graph, with fakes.
+# No ROS needed.
+import math
+
+import pytest
+
+from pill_bottle_nodes import accuracy_node, node_graph
+from pill_bottle_nodes.demo import Demo, summarize_plan
+from pill_bottle_nodes.geometry import PLANNER_SETTINGS, plan_turn_only
+from pill_bottle_nodes.orientation_grasp import plan_sequence
+
+G0 = (-0.02, -0.25, 0.40)        # grasp center with the arm in, wrist straight (base_link)
+TURN = dict(PLANNER_SETTINGS, base_moves="rotate")
+
+
+def seq(bottle, orientation="upright", surface=0.0, axis=0.0, p=TURN):
+    return plan_sequence(bottle, orientation, surface, axis, 0.0, 0.4, G0, p)
+
+
+# ---------------- turn-only planner ----------------
+
+def test_turn_only_turns_then_reaches_without_driving():
+    s = seq((0.5, 0.25, 0.05))                      # ahead and to the left: needs a turn
+    assert s["ok"]
+    assert all(st["next_step"] in ("rotate_base", "reach") for st in s["steps"])
+    assert s["steps"][0]["next_step"] == "rotate_base"
+    assert abs(s["bottle"][0] - G0[0]) < 0.03 and s["bottle"][1] < 0    # on the arm line, arm side
+    f = s["final"]
+    assert PLANNER_SETTINGS["arm_min_grasp"] <= f["arm_grasp"] - f["grasp_depth"] and f["arm_grasp"] <= PLANNER_SETTINGS["arm_max"]
+
+
+def test_turn_only_out_of_reach_says_how_far_it_would_move_up():
+    s = seq((1.6, 0.0, 0.05))
+    assert not s["ok"]
+    f = s["final"]
+    assert f["next_step"] == "drive_base" and f["base_translate"] > 0.5
+    out = summarize_plan(s, {"orientation": "upright", "surface_z": 0.0})
+    assert "would have moved up" in out["text"] and out["move_up_m"] > 0.5
+
+
+def test_turn_only_too_close_says_back_up():
+    out = summarize_plan(seq((0.05, -0.1, 0.05)), {"orientation": "upright", "surface_z": 0.0})
+    assert out["back_up_m"] > 0 and "back up" in out["text"]
+
+
+def test_upright_normal_grab_knocked_over_drop_claw():
+    up = summarize_plan(seq((0.0, -0.55, 0.75), surface=0.72), {"orientation": "upright", "surface_z": 0.72})
+    assert up["ok"] and up["grab"] == "normal" and "middle of the claw" in up["text"]
+    # lying with its axis along the arm line after the turn (bottle straight out to the side: axis along base y)
+    down = summarize_plan(seq((0.0, -0.55, 0.02), "lying", 0.0, math.pi / 2),
+                          {"orientation": "lying", "surface_z": 0.0})
+    assert down["ok"] and down["grab"] == "drop_claw" and "drop" in down["text"]
+    assert down["floor"] and "No backing up" in down["text"]
+
+
+def test_turn_only_lying_across_the_arm_reports_it():
+    p = plan_turn_only((0.0, -0.55, 0.02), "lying", 0.0, 0.0, 0.0, 0.4, G0, TURN)   # axis across the arm
+    assert not p["success"] and "beside it" in p["message"]
+
+
+def test_none_mode_never_turns():
+    p = plan_turn_only((0.5, 0.25, 0.05), "upright", 0.0, 0.0, 0.0, 0.4, G0, dict(PLANNER_SETTINGS, base_moves="none"))
+    assert not p["success"] and p["next_step"] == "rotate_base"
+
+
+def test_default_planner_still_drives():
+    s = seq((1.6, 0.0, 0.05), p=PLANNER_SETTINGS)
+    assert any(st["next_step"] == "drive_base" for st in s["steps"])
+
+
+# ---------------- the demo ----------------
+
+class FakeIO:
+    """A room: bottles and a bin at fixed odom spots; look(pan) sees what's within 25 deg of the pan."""
+
+    def __init__(self, bottles, bin_xyz=(0.0, -1.0, 0.3), pick=None, moved=None):
+        self.bottles = {f"b{i}": list(b) for i, b in enumerate(bottles)}
+        self.bin = bin_xyz
+        self.in_bin = 0
+        self.picked = []
+        self.pick_result = pick or {}
+        self.moved = moved or {}          # bottle key -> new spot after the first pick attempt
+        self.looks = 0
+
+    def pose(self):
+        return (0.0, 0.0, 0.0)
+
+    def _visible(self, xyz, pan):
+        a = math.atan2(xyz[1], xyz[0])
+        return abs(math.atan2(math.sin(a - pan), math.cos(a - pan))) < math.radians(25)
+
+    def look(self, pan):
+        self.looks += 1
+        out = [("bottle", tuple(v), {"orientation": "upright", "surface_z": 0.0}) for v in self.bottles.values()
+               if self._visible(v, pan)]
+        if self.bin and self._visible(self.bin, pan):
+            out.append(("bin", self.bin, {"rim_z": 0.3}))
+        return out
+
+    def _key(self, xyz):
+        return min(self.bottles, key=lambda k: math.hypot(self.bottles[k][0] - xyz[0], self.bottles[k][1] - xyz[1]))
+
+    def pick(self, item, attempts=0):
+        k = self._key(item["xyz"])
+        if k in self.moved:
+            self.bottles[k] = list(self.moved.pop(k))
+            return {"status": "missing", "why": "not at the saved spot"}
+        if math.hypot(self.bottles[k][0] - item["xyz"][0], self.bottles[k][1] - item["xyz"][1]) > 0.3:
+            return {"status": "missing"}
+        r = dict({"status": "picked", "verified": True, "attempts_used": 1}, **self.pick_result.get(k, {}))
+        if r["status"] == "picked":
+            self.picked.append(k)
+            del self.bottles[k]
+        return r
+
+    def drop(self, b):
+        self.in_bin += 1
+        return True
+
+    def count_in_bin(self, b):
+        return self.in_bin
+
+    def plan_for(self, item):
+        rel = item["xyz"]
+        return seq((rel[0], rel[1], rel[2]))
+
+
+def test_survey_finds_each_bottle_then_the_bin_and_orders_far_first():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05), (-0.7, 0.2, 0.05)], bin_xyz=(0.0, -1.0, 0.3))
+    lines = []
+    d = Demo(io, 3, 1, say=lines.append)
+    c = d.survey()
+    assert c["bottles_seen"] == 3 and c["bin_seen"] == 1 and c["bottles_ok"] and c["bin_ok"]
+    text = "\n".join(lines)
+    assert text.index("Bottle 1 of 3") < text.index("Bottle 2 of 3") < text.index("Bottle 3 of 3") < text.index("Bin at")
+    far = [d.mem.get(i)["xyz"] for i in d.order]
+    dist = [math.hypot(x - 0.0, y + 1.0) for x, y, _ in far]
+    assert dist == sorted(dist, reverse=True)
+    assert any("Bin:" in ln for ln in d.coordinates())
+
+
+def test_full_demo_bins_everything_and_succeeds():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)])
+    d = Demo(io, 2, 1, say=lambda t: None)
+    assert d.run() == "SUCCESS"
+    assert io.in_bin == 2 and d.mem.bin_camera_count == 2
+    assert all(b.get("verified_in_claw") and b.get("seen_in_bin") for b in d.bottles(("in_bin",)))
+
+
+def test_missing_bottle_is_reported():
+    io = FakeIO([(0.8, 0.0, 0.05)])
+    d = Demo(io, 2, 1, say=lambda t: None)
+    assert d.run() == "MISS"
+    assert any("never seen" in ln for ln in d.report())
+
+
+def test_failed_grab_is_reported_and_others_continue():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)], pick={"b0": {"status": "missed", "why": "3 grabs missed"}})
+    d = Demo(io, 2, 1, say=lambda t: None)
+    assert d.run() == "MISS"
+    assert io.in_bin == 1
+    assert any("MISSED" in ln and "3 grabs missed" in ln for ln in d.report())
+
+
+def test_moved_bottle_is_found_again_and_picked():
+    io = FakeIO([(0.8, 0.0, 0.05)], moved={"b0": (0.0, 0.8, 0.05)})
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    assert d.run() == "SUCCESS"
+    assert any("replanning" in ln for ln in lines)
+    assert len(d.bottles()) == 1
+
+
+def test_no_bin_on_purpose_is_a_success_for_t2():
+    io = FakeIO([(0.8, 0.0, 0.05)], bin_xyz=None)
+    lines = []
+    d = Demo(io, 1, 0, say=lines.append)
+    c = d.survey()
+    assert c["bin_ok"] and c["bottles_ok"]
+    assert any("that's right" in ln for ln in lines)
+
+
+def test_no_bin_means_nothing_is_picked():
+    io = FakeIO([(0.8, 0.0, 0.05)], bin_xyz=None)
+    d = Demo(io, 1, 1, say=lambda t: None)
+    d.survey()
+    d.act()
+    assert io.picked == []
+
+
+def test_extra_bottle_is_noted_and_left():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)])
+    d = Demo(io, 1, 1, {"full_sweep": True}, say=lambda t: None)     # T2 sweeps all the way round
+    c = d.survey()
+    assert c["extra_bottles"] == 1 and not c["bottles_ok"]
+
+
+# ---------------- accuracy + graph ----------------
+
+def test_accuracy_counts_success_only(tmp_path):
+    d = str(tmp_path)
+    accuracy_node.append("T2", "SUCCESS", "0b_0bin", results_dir=d)       # nothing out on purpose -> SUCCESS
+    accuracy_node.append("T2", "NOT_FOUND", "3b_1bin", results_dir=d)
+    accuracy_node.append("DEMO", "SUCCESS", "3_table", {"in_bin": 3}, results_dir=d)
+    data = accuracy_node.load(d)
+    s = accuracy_node.summary(data)
+    assert s["T2"]["n"] == 2 and s["T2"]["successes"] == 1 and s["T2"]["rate"] == 0.5
+    text = accuracy_node.table(s, data)
+    assert "Demo runs" in text and "3_table" in text
+    with pytest.raises(ValueError):
+        accuracy_node.append("T2", "GREAT", results_dir=d)
+
+
+def test_node_graph_edges_and_outputs():
+    g = {"/camera_throttle": {"pub": [("/camera_throttled/color/image_raw", "")], "sub": [], "srv": [],
+                              "act_srv": [], "act_cli": []},
+         "/bottle_detector": {"pub": [("/pill_bottle/detections", "")], "sub": [("/camera_throttled/color/image_raw", "")],
+                              "srv": [], "act_srv": [], "act_cli": []},
+         "/look_server": {"pub": [], "sub": [("/pill_bottle/detections", "")], "srv": [],
+                          "act_srv": [("/pill_bottle/look", "")], "act_cli": []},
+         "/demo": {"pub": [], "sub": [], "srv": [], "act_srv": [], "act_cli": [("/pill_bottle/look", "")]}}
+    e = node_graph.edges(g)
+    assert ("/camera_throttle", "/bottle_detector", "/camera_throttled/color/image_raw", "topic") in e
+    assert ("/demo", "/look_server", "/pill_bottle/look", "action") in e
+    assert "cluster_robot" in node_graph.to_dot(g)
+    assert "flowchart LR" in node_graph.to_html(g)
+    assert node_graph.where("/camera_throttle") == "robot"
+
+
+def test_recorder_frame():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    try:
+        from pill_bottle_nodes.demo_recorder import compose, srt_time
+    except ImportError:
+        pytest.skip("no rclpy here")
+    f = compose(np.zeros((640, 360, 3), np.uint8), np.zeros((480, 640, 3), np.uint8), ["a", "b"], "DEMO", 3.2)
+    assert f.shape == (720, 1280, 3)
+    assert srt_time(61.5) == "00:01:01,500"

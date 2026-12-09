@@ -39,7 +39,7 @@ Rebuild after pulling this update, because it adds new programs.
 
 ## Every session
 
-The camera driver stays on the robot. Prof. Martinson's `rgbd_synchronizer` republishes it, throttled, on
+The camera driver stays on the robot. Prof. Martinson's `synchronized_throttle_node` republishes it, throttled, on
 `/camera_throttled/...`, and YOLO runs on the **laptop**. Laptop setup: see `ros2_ws/README.md`, "One-time setup".
 Charger: robot on = **square** mode, robot off = **circle**.
 

@@ -59,7 +59,7 @@ def test_cameras():
     while time.time() < end:
         rclpy.spin_once(n, timeout_sec=0.1)
     rates = {k: c / secs for k, c in n.count.items()}
-    # rgbd_synchronizer sends a few matched head sets a second and gripper_camera 3 claw images; the detector
+    # synchronized_throttle_node sends a few matched head sets a second and gripper_camera 3 claw images; the detector
     # and gripper_vision use 2 a second. Run this on the laptop to check what actually arrives over Wi-Fi.
     need = {"head color": 1.5, "head depth": 1.5, "head info": 1.5, "claw camera": 1.5}
     allok = True
@@ -139,7 +139,7 @@ def test_distance():
         _verdict(len(set(ors)) == 1, f"orientation consistent: {sorted(set(ors))}")
         print(f"\n       MEAN  x {statistics.mean(xs):+.3f}  y {statistics.mean(ys):+.3f}  z {statistics.mean(zs):+.3f} m")
         print("       Measure from the center of the robot's base (between the wheels) to the bottle's center.")
-        print("       PASS if within 2 cm up to 1 m away (4 cm at 1.5 m).")
+        print("       PASS if within 2 cm up to 1.2 m away (3 cm farther out).")
     c.close()
     rclpy.try_shutdown()
 
@@ -166,7 +166,7 @@ def test_gripper_vision():
         time.sleep(1.0)
     _verdict(seen >= 15, f"seen in {seen}/20 readings (want >= 15 while the bottle is in front of the claw)")
     print("       Offset sign: moving the bottle toward the robot's FRONT should change offset the same way each time.")
-    print("       If refine moves the base the wrong way in test_arm, set gripcam_sign:=-1.0 on task_manager.")
+    print("       If the claw-camera refine nudges the wrong way in test_grasp: ros2 param set /grasp_server gripcam_sign -1.0")
     c.close()
     rclpy.try_shutdown()
 
@@ -363,7 +363,8 @@ def test_gripper():
         _verdict(e_bottle > max(3 * e_empty, e_empty + 2.0),
                  f"effort on the bottle {e_bottle:.2f} vs empty {e_empty:.2f} (want clearly higher)")
         thr = round((e_empty + e_bottle) / 2, 2)
-        print(f"   -> use grip_effort_min:={thr} (halfway between empty {e_empty:.2f} and bottle {e_bottle:.2f})")
+        print(f"   -> use grip_effort_min {thr} (halfway between empty {e_empty:.2f} and bottle {e_bottle:.2f}):\n"
+              f"      ros2 param set /grasp_server grip_effort_min {thr}")
 
         if ask(f"4) Hold test: let go of the bottle (keep a hand under it). Watch for {hold_s:.0f} s?"):
             path = _out(f"gripper_hold_{time.strftime('%Y%m%d_%H%M%S')}.csv")
@@ -384,11 +385,12 @@ def test_gripper():
             held = ask("   Is the bottle still in the claw right now?")
             print(f"   saved {path}")
             if held and e_end >= thr:
-                print("   Grip works on the bottle. Next: test_grasp with -p grip_effort_min:=" + str(thr))
+                print(f"   Grip works on the bottle. Next: ros2 param set /grasp_server grip_effort_min {thr}, then test_grasp")
             elif held:
                 print("   The bottle is held but the effort sagged. Use a lower grip_effort_min, or a harder squeeze.")
             else:
-                print("   It dropped: try a harder squeeze (-p gripper_squeeze:=-0.03) and grip lower on the bottle.")
+                print("   It dropped: try a harder squeeze (ros2 run ... test_gripper --ros-args -p gripper_squeeze:=-0.03), "
+                      "then set the same on /grasp_server.")
         if ask("5) Open the claw (catch the bottle)?"):
             c.move(gripper_aperture=op)
     finally:

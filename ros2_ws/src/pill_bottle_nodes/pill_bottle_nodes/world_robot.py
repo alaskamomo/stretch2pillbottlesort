@@ -31,8 +31,9 @@ ROBOT_WORLD_SETTINGS = {
     "travel_lift": 0.35,           # lift at least this high before driving, so the arm is above the lidar
     "reacquire_m": 0.35,           # a bottle within this of where it should be is the same bottle
     "pick_attempts": 3,
-    "allow_base_moves": True,      # false = never turn/drive the base for a grab; a bottle out of reach is reported
-                                   # (robot.launch.py base_moves:=false sets this on grasp_server)
+    "base_moves": "all",           # all = turn and drive for a grab/drop; rotate = turn in place only (the demo);
+                                   # none = never. A bottle it can't reach is reported, not driven to.
+                                   # robot.launch.py base_moves:=rotate sets this on grasp_server AND grasp_planner
     "verify_pick": True,
     "drop_clearance_m": 0.08,      # bottle bottom this far above the bin rim when it lets go
     "bin_depth_offset_m": 0.08,    # the camera sees the bin's near wall; its center is about this much farther
@@ -210,9 +211,10 @@ class RosIO:
                 return None, st, plan.message
             if plan.next_step == "reach":
                 return plan, st, ""
-            if not self.s.get("allow_base_moves", True):
-                return None, st, (f"needs a base move ({plan.next_step}) and base moves are paused: put the bottle "
-                                  "within the arm's reach")
+            mode = base_mode(self.s)
+            if mode == "none" or (mode == "rotate" and plan.next_step != "rotate_base"):
+                return None, st, (f"needs a base move ({plan.next_step}) and base moves are "
+                                  f"{'off' if mode == 'none' else 'turn-only'}: put the bottle within the arm's reach")
             if plan.next_step == "rotate_base":
                 self.rotate(plan.base_rotate)
             else:
@@ -264,22 +266,29 @@ class RosIO:
             wrist = self.c.position("link_wrist_yaw")
             grasp_c = self.c.position("link_grasp_center")
             g0 = grasp_center_at_yaw0(wrist, grasp_c)
+            mode = base_mode(self.s)
             plan = plan_drop(xyz, rim, self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0,
-                             PLANNER_SETTINGS, self.s["drop_clearance_m"])
+                             dict(PLANNER_SETTINGS, base_moves=mode), self.s["drop_clearance_m"])
             self.say(f"   drop plan [{plan['next_step']}]: {plan['message']}")
             if not plan["success"]:
                 return False
             if plan["next_step"] == "rotate_base":
+                if mode == "none":
+                    self.say("   the bin needs a base turn and base moves are off; not dropping")
+                    return False
                 self.rotate(plan["base_rotate"])
                 continue
             if plan["next_step"] == "drive_base":
+                if mode != "all":
+                    self.say("   the bin is out of the arm's reach and base driving is off; not dropping")
+                    return False
                 self.translate(plan["base_translate"])
                 continue
             m = self.tm.move
             m("retract the arm", wrist_extension=0.0)
             m("lift over the bin rim", joint_lift=plan["lift_clear"])
             m("point the wrist out", joint_wrist_yaw=0.0)
-            if plan["base_translate"]:
+            if plan["base_translate"] and mode == "all":
                 m(f"line up with the bin ({plan['base_translate']:+.3f} m)", translate_mobile_base=plan["base_translate"])
             m("reach over the bin", wrist_extension=plan["arm_grasp"])
             m("lower toward the rim", joint_lift=plan["lift"])
@@ -317,6 +326,16 @@ class RosIO:
         except Exception:
             pose = None
         return cv2.imwrite(path, draw_map(memory, pose, self.path, title=title))
+
+
+def base_mode(s):
+    """"all" | "rotate" | "none" from the base_moves setting (true/false also accepted)."""
+    v = str(s.get("base_moves", "all")).strip().lower()
+    if v in ("true", "1", "yes", "all"):
+        return "all"
+    if v in ("rotate", "turn", "turn_only", "turn-only"):
+        return "rotate"
+    return "none"
 
 
 def make_state(xyz_base, extra):

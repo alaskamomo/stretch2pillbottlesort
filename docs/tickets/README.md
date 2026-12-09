@@ -3,7 +3,7 @@
 T0 (results tracking) + 9 tests: 4 component, 4 integration, 1 demo. Run them in this order.
 
 The code is split into ROS 2 nodes (diagram: `docs/node_map.html`). The **robot** runs the hardware, the
-throttled camera (`rgbd_synchronizer`, `/camera_throttled/...`), `motion_node`, `grasp_planner` and the skill
+throttled camera (`synchronized_throttle_node`, `/camera_throttled/...`), `motion_node`, `grasp_planner` and the skill
 nodes `look_server`, `grasp_server`, `navigator` (actions). The **laptop** runs perception only: `bottle_detector`
 (YOLO), `bottle_localizer`, `gripper_vision`, `orientation_classifier`, `label_reader`. Testers are clients and
 run on either machine, except T3, which must run on the laptop. A component test checks one node or a small

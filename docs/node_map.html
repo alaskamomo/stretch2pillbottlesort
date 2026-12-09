@@ -66,12 +66,12 @@ td:nth-child(2), td:nth-child(3) { max-width: 26ch; }
 <main>
   <header>
     <h1>Pill Bottle Node Map</h1>
-    <p class="lede">ROS 2 Humble layout for the Stretch 2 pill bottle demo. Every job is its own node, and nodes only talk through topics, services and actions. The robot runs the hardware, Prof. Martinson's throttled camera (<code>rgbd_synchronizer</code>), motion, and three skill nodes that offer actions. The laptop runs perception only (YOLO, depth, claw vision, label OCR). The mission and testers are action clients that can run on either machine.</p>
+    <p class="lede">ROS 2 Humble layout for the Stretch 2 pill bottle demo. Every job is its own node, and nodes only talk through topics, services and actions. The robot runs the hardware, Prof. Martinson's throttled camera (<code>synchronized_throttle_node</code>), motion, and three skill nodes that offer actions. The laptop runs perception only (YOLO, depth, claw vision, label OCR). The mission and testers are action clients that can run on either machine.</p>
   </header>
 
   <figure>
     <div class="scroll">
-    <svg viewBox="0 0 1100 670" role="img" aria-label="Robot: the head camera feeds rgbd_synchronizer, which sends throttled images over Wi-Fi to the laptop's perception nodes; the claw camera goes to gripper_vision on the laptop. Perception results come back to the robot's skill nodes: detections to look_server, bottle state and gripper view to grasp_server, which also calls label_reader on the laptop. The skill nodes move the robot through motion_node and the Stretch driver; navigator also uses the lidar; grasp_server asks grasp_planner for plans. The mission and testers call the skill nodes' actions.">
+    <svg viewBox="0 0 1100 670" role="img" aria-label="Robot: the head camera feeds synchronized_throttle_node, which sends throttled images over Wi-Fi to the laptop's perception nodes; the claw camera goes to gripper_vision on the laptop. Perception results come back to the robot's skill nodes: detections to look_server, bottle state and gripper view to grasp_server, which also calls label_reader on the laptop. The skill nodes move the robot through motion_node and the Stretch driver; navigator also uses the lidar; grasp_server asks grasp_planner for plans. The mission and testers call the skill nodes' actions.">
       <defs>
         <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
           <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
@@ -136,7 +136,7 @@ td:nth-child(2), td:nth-child(3) { max-width: 26ch; }
       <text class="sub" x="115" y="491" text-anchor="middle">/scan</text>
 
       <rect class="n-drv" x="225" y="60" width="170" height="70" rx="6"/>
-      <text class="name" x="310" y="85" text-anchor="middle">rgbd_synchronizer</text>
+      <text class="name" x="310" y="85" text-anchor="middle">synchronized_throttle_node</text>
       <text class="sub" x="310" y="103" text-anchor="middle">synchronized_throttle</text>
       <text class="sub" x="310" y="119" text-anchor="middle">color+depth+info, fewer/s</text>
 
@@ -204,12 +204,20 @@ td:nth-child(2), td:nth-child(3) { max-width: 26ch; }
   </figure>
 
   <section>
+    <h2>Friday demo setup (Dec 11)</h2>
+    <p>To save the robot's battery, the skill nodes move to the laptop for the demo (<code>./run_robot.sh demo</code> on the robot, <code>./run_laptop.sh demo</code> on the laptop). The base only turns (<code>base_moves:=rotate</code>). For the live diagram of what's actually running, use <code>ros2 run pill_bottle_nodes node_graph</code>.</p>
+    <table>
+      <tr><th>Robot</th><td>Stretch driver, head D435i (light), camera throttle (prof's fixed / C++ <code>rgbd_throttle</code> / Python <code>camera_throttle</code>), <code>gripper_camera</code>, <code>motion_node</code>, <code>grasp_planner</code></td></tr>
+      <tr><th>Laptop</th><td><code>bottle_detector</code>, <code>bottle_localizer</code>, <code>gripper_vision</code>, <code>look_server</code>, <code>grasp_server</code>, <code>demo_recorder</code> (video per run), <code>accuracy_node</code> (accuracy of every test + demo outcomes)</td></tr>
+      <tr><th>Clients</th><td><code>demo</code>, <code>t1a_plan</code>, <code>t1b_act</code>, <code>t2_count</code>, <code>test_grip_see</code>, <code>test_grip_orientation</code>: call <code>/pill_bottle/look</code>, <code>count_bin</code>, <code>pick</code>, <code>drop</code>; publish <code>/pill_bottle/demo_status</code></td></tr>
+    </table>
+
     <h2>How to run</h2>
     <div class="tablewrap">
     <table>
       <thead><tr><th>Where</th><th>Command</th><th>Starts</th></tr></thead>
       <tbody>
-        <tr><td>Robot (ssh)</td><td><code>ros2 launch pill_bottle_nodes robot.launch.py</code></td><td>driver, head camera, rgbd_synchronizer, lidar, gripper_camera, motion_node, grasp_planner, look_server, grasp_server, navigator. Options: <code>lidar:=false</code>, <code>skills:=false</code>, <code>mode:=navigation</code></td></tr>
+        <tr><td>Robot (ssh)</td><td><code>ros2 launch pill_bottle_nodes robot.launch.py</code></td><td>driver, head camera, synchronized_throttle_node, lidar, gripper_camera, motion_node, grasp_planner, look_server, grasp_server, navigator. Options: <code>lidar:=false</code>, <code>skills:=false</code>, <code>mode:=navigation</code></td></tr>
         <tr><td>Laptop</td><td><code>ros2 launch pill_bottle_nodes laptop.launch.py stage:=…</code></td><td>only the perception nodes that test needs</td></tr>
         <tr><td>Robot or laptop</td><td><code>ros2 run pill_bottle_nodes test_…</code> / <code>demo_run</code></td><td>the client (test_range must run on the laptop)</td></tr>
       </tbody>
@@ -225,7 +233,7 @@ td:nth-child(2), td:nth-child(3) { max-width: 26ch; }
       <thead><tr><th>Tester</th><th>What the component does</th><th>How to test</th><th>Expected outcome (pass)</th><th>Robot</th></tr></thead>
       <tbody>
         <tr><td><code>test_cameras</code><br><span class="sub2">stage:=cameras</span></td>
-          <td>rgbd_synchronizer sends throttled head color + aligned depth; gripper_camera sends the claw image</td>
+          <td>synchronized_throttle_node sends throttled head color + aligned depth; gripper_camera sends the claw image</td>
           <td>Run on the laptop; counts what arrives for 5 s, saves one frame from each camera</td>
           <td>Head color, depth and claw arrive on the laptop at 1.5 Hz or more; depth matches color size; head frame upright after rotation; claw frame shows the fingertips</td>
           <td><span class="pill still">still</span></td></tr>

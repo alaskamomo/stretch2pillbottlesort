@@ -117,17 +117,19 @@ class ActionIO:
             raise RuntimeError(why)
 
     # ---------- arm (grasp_server) ----------
-    def pick(self, item):
+    def pick(self, item, attempts=0):
         from pill_bottle_interfaces.action import PickBottle
         self._ok_to(f"pick up {item['id']}")
         g = PickBottle.Goal()
         g.use_target, g.target, g.item_id = True, point(item["xyz"]), str(item["id"])
         g.read_label = bool(self.p.get("read_label", True))
+        g.attempts = int(attempts)
         r = self._call("pick", g, 900.0)
         if r.status == "canceled":
             raise RuntimeError("pick was canceled")
         out = {"status": r.status if r.status != "error" else "missed", "why": r.why,
-               "orientation": r.orientation or None, "verified": r.verified}
+               "orientation": r.orientation or None, "verified": r.verified, "attempts_used": r.attempts_used,
+               "outcome": r.outcome}
         if r.status == "picked":
             out["xyz"] = xyz(r.position)
         if r.label_json:
@@ -149,6 +151,25 @@ class ActionIO:
         g.bin, g.rim_z = point(bin_item["xyz"]), float(bin_item.get("rim_z") or 0.0)
         n = self._call("count_bin", g, 60.0, raise_on_abort=True).count
         return None if n < 0 else int(n)
+
+    # ---------- planning without moving (T1a) ----------
+    def plan_for(self, item, base_moves=None):
+        """The whole grasp plan for a remembered bottle from where the robot is now, base moves SIMULATED
+        (orientation_grasp.plan_sequence), so nothing moves. base_moves: all | rotate | none (default: this
+        node's base_moves parameter, else rotate)."""
+        from .geometry import PLANNER_SETTINGS, grasp_center_at_yaw0
+        from .orientation_grasp import plan_sequence
+        from .world import to_robot
+        pose = self.pose()
+        rel = to_robot(pose, item["xyz"][:2])
+        g0 = grasp_center_at_yaw0(self.c.position("link_wrist_yaw"), self.c.position("link_grasp_center"))
+        p = {**PLANNER_SETTINGS, **{k: self.p[k] for k in PLANNER_SETTINGS if k in self.p}}
+        p["base_moves"] = base_moves or self.p.get("base_moves", "rotate")
+        # axis_yaw from look_server is in base_link at the time it was seen; the base hasn't moved since (T1a)
+        return plan_sequence((rel[0], rel[1], item["xyz"][2]), item.get("orientation") or "upright",
+                             float(item.get("surface_z", 0.0) or 0.0), float(item.get("axis_yaw", 0.0) or 0.0),
+                             self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0, p,
+                             max_moves=int(self.p.get("max_base_moves", 10)))
 
     def save_map(self, memory, path, title=""):
         from .map_drawing import draw_map

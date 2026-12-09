@@ -31,3 +31,11 @@ Depends on: T1a, T1b, T2, T3, T9, T12, T16, T18
 - Recording slows the robot computer; lower the video fps if it does
 - Wi-Fi drop: the laptop's perception stops getting frames, so looks and checks fail; stay close to the router
 - Ctrl+C in `demo_run` cancels the current action; the arm stops where it is
+
+
+## Update Dec 7: Friday demo (turn only)
+`ros2 run pill_bottle_nodes demo` (`./run_laptop.sh demo`, robot `./run_robot.sh demo`). Logs as **DEMO**. It's
+T1a + T1b with no driving: 2–3 bottles and 1 bin. Each run is recorded by `demo_recorder` to
+`~/pill_tests/videos/` (head view with boxes, claw view, and what it says as subtitles). `accuracy_node` keeps the
+outcome table in `~/stretch_test_results/accuracy.md`. Also film it with a phone: the head camera only sends about 2
+frames a second.

@@ -4,10 +4,11 @@ The demo is built the ROS 2 way: **every job is its own node, and nodes only tal
 actions.** Any node can be started, tested or restarted on its own, and on either machine.
 Diagram: `docs/node_map.html`.
 
-- **Robot**: the hardware, the throttled camera, `motion_node`, `grasp_planner`, and three **skill nodes** that
-  offer actions: `look_server`, `grasp_server`, `navigator`.
+- **Robot**: the hardware, the throttled camera, `motion_node` and `grasp_planner`. For the demo that's all, to save
+  battery. The **skill nodes** (`look_server`, `grasp_server`, `navigator`) offer actions and can run on either
+  machine; `./run_robot.sh grasp` runs them on the robot instead.
 - **Laptop**: **perception only** (YOLO, depth to x/y/z, claw vision, orientation, label OCR). It reads the
-  throttled camera topics from Prof. Martinson's `synchronized_throttle` (`rgbd_synchronizer`, `/camera_throttled/...`).
+  throttled camera topics from Prof. Martinson's `synchronized_throttle` (`synchronized_throttle_node`, `/camera_throttled/...`).
 - **Mission / testers** (`demo_run`, `task_manager`, `test_*`): action clients. They decide what to do next and ask
   the skill nodes to do it. Run them on the robot (ssh) or the laptop; they work the same.
 
@@ -18,13 +19,15 @@ Diagram: `docs/node_map.html`.
 | `pill_bottle_interfaces` | Messages (`Detection(s)`, `BottleState`, `GripperView`, `SeenObject`, `Circle`, `Obstacles`), services (`PlanGrasp`, `MoveJoints`, `ReadLabelImage`), actions (`Look`, `CountBin`, `PickBottle`, `DropInBin`, `DriveTo`, `MoveBase`) |
 | `pill_bottle_nodes` | The nodes, the mission, the testers, and `robot.launch.py` / `laptop.launch.py` |
 | `bottle_tracking` | T1–T3 testers (detector with memory, head tracking, head search, approach planner) |
+| `pill_bottle_cpp` | C++ `rgbd_throttle` (opt-in: delete its `COLCON_IGNORE` to build it; see its README) |
+| `prof_synchronized_throttle_fix/` | Prof. Martinson's `synchronized_throttle` with the `bad_weak_ptr` crash fixed (copy it onto the robot's package; see its README) |
 
 ## Nodes
 
 | Where | Node | Kind | Interface |
 | --- | --- | --- | --- |
 | robot | Stretch driver, D435i, lidar | hardware (Hello Robot) | `/joint_states`, tf, `/camera/...`, `/scan` |
-| robot | `rgbd_synchronizer` | camera throttle (Prof. Martinson) | republishes matched color + depth + camera_info on `/camera_throttled/...` |
+| robot | `synchronized_throttle_node` / `rgbd_throttle` (C++) / `camera_throttle` | camera throttle | republishes matched color + depth + camera_info on `/camera_throttled/...` (check_camera picks the one that works) |
 | robot | `gripper_camera` | hardware | `/gripper_camera/image_raw` (3 Hz) |
 | robot | `motion_node` | control | service `/pill_bottle/move_joints` (only node that moves the robot) |
 | robot | `grasp_planner` | control | service `/pill_bottle/plan_grasp` (never moves) |
@@ -36,7 +39,10 @@ Diagram: `docs/node_map.html`.
 | laptop | `gripper_vision` | perception | claw image → `/pill_bottle/gripper_view` |
 | laptop | `orientation_classifier` | perception (T17) | → `/pill_bottle/orientation_vision` |
 | laptop | **`label_reader`** | perception (Gemini/EasyOCR) | service `/pill_bottle/read_label_image` (the laptop has internet; the robot doesn't) |
-| either | `demo_run`, `task_manager`, testers | clients | call the actions and services above |
+| laptop | `demo_recorder` | recording | head view (with boxes) + claw view + what the run says → `~/pill_tests/videos/<run>.mp4` (+ `.srt`, `.txt`), one file per run |
+| laptop | `accuracy_node` | results | watches `~/stretch_test_results/*.csv`, listens on `/pill_bottle/result`; writes `accuracy.md`, publishes `/pill_bottle/accuracy` |
+| either | `demo`, `t1a_plan`, `t1b_act`, `t2_count`, `test_grip_*`, `demo_run`, testers | clients | call the actions and services above; print + publish `/pill_bottle/demo_status` |
+| either | `node_graph` | tool | saves the running node graph as `.html` / `.dot` / `.md` (works over ssh) |
 
 Why actions for the skills: picking up a bottle or driving around an obstacle takes seconds to minutes. An action
 streams what it's doing (you see each step in the client's terminal) and can be canceled (Ctrl+C in the client
@@ -49,13 +55,110 @@ longer import that code to move the robot; they go through `action_io.ActionIO`.
 Grasp settings are now `grasp_server` parameters, so a change needs no restart:
 `ros2 param set /grasp_server gripper_squeeze -0.03`.
 
+## Friday demo (Dec 11): turn only
+
+```bash
+# ROBOT (ssh)
+~/stretch2pillbottlesort/scripts/run_robot.sh demo --check   # camera check, then hardware + throttle + claw cam
+# LAPTOP
+~/stretch2pillbottlesort/scripts/run_laptop.sh friday        # t2 grip grip_orient t1a t1b demo, back to back
+~/stretch2pillbottlesort/scripts/run_laptop.sh demo          # just the demo
+```
+
+What `demo` does (`demo.py`; the base only TURNS, `base_moves:=rotate`):
+1. Asks how many bottles are out, and how many bins (1, or 0 on purpose).
+2. Sweeps the head pan by pan. Prints each new bottle as it finds it ("Bottle 1 of 3 at (x, y, z) m, upright"),
+   stops once it has them all, then looks for the bin (it never moves, so it looks once).
+3. Plans every bottle, farthest from the bin first, without moving: the turn, then either the normal grab (upright,
+   bottle in the middle of the claw) or "drop the claw" (knocked over: claw raised above the bottle, wrist tilted
+   down onto it). A bottle the arm can't reach after turning says "OUT OF RANGE: it would have moved up X m", and
+   one too close says "would back up X m".
+4. For each bottle: pick (max 3 grabs), hold it up so the head camera can confirm it's in the claw, turn, drop it in
+   the bin, then look into the bin to check it's there. A bottle that isn't where it was → look around, replan.
+5. Final head-camera count of the bin vs the number you gave. It prints the report, every missed bottle and why, and
+   the coordinates of the bin and each bottle (odom frame: the robot's start spot is (0, 0), facing +x).
+
+Every line also goes to `/pill_bottle/demo_status`. `demo_recorder` saves each run as its own video, and the outcome
+is logged for `accuracy_node`. Something left out on purpose (no bin, no bottle) that the robot correctly reports
+missing counts as SUCCESS. Reports: `~/pill_tests/DEMO_<time>/`. Videos: `~/pill_tests/videos/`.
+Accuracy: `~/stretch_test_results/accuracy.md`.
+
+| Test | Program | Checks | Log ID |
+| --- | --- | --- | --- |
+| T2 | `t2_count` | sequential look-around: bottles seen vs the count you gave (extras = FALSE_POSITIVE), bin seen vs 1 (or 0) | T2 |
+| Gripper | `test_grip_see` | says if it sees the bottle ("none" trials on purpose), then grabs it and puts it back | GRIP |
+| Gripper orientation | `test_grip_orientation` | sees it? upright or knocked over? which grab? Then grabs it | GRIP_ORIENT |
+| T1a | `t1a_plan` | count + bin + a plan for each bottle (out of range / orientation / floor + back up). Only the head moves | T1a |
+| T1b | `t1b_act` | T1a, then does it (pick, check claw, bin, check bin), replanning if a bottle moved | T1b |
+| Demo | `demo` | the whole thing | DEMO |
+
+Node diagram of what's running, straight from ROS (on the robot or the laptop, while the nodes are up):
+`ros2 run pill_bottle_nodes node_graph` → `~/pill_tests/node_graph_<time>.html` (open in a browser).
+
 ## Paused for now (Dec 2026)
 
-Base movement and label reading are switched off but kept: `robot.launch.py` doesn't start `navigator`,
-`grasp_server` won't turn or drive the base (a bottle out of reach is reported), and `read_label` defaults to
-false. Turn them back on with `robot.launch.py base_moves:=true` and `-p read_label:=true` (+ laptop stage `label`).
+Base DRIVING and label reading are switched off but kept. Turning in place is on for the demo
+(`base_moves:=rotate`, the default). `robot.launch.py` doesn't start `navigator`, and `read_label` defaults to
+false. Turn them back on with `robot.launch.py base_moves:=all` and `-p read_label:=true` (+ laptop stage `label`).
+
+## Run scripts (easiest way to run tests)
+
+`scripts/` in the repo has two scripts so you don't have to type the launch commands:
+
+```bash
+# ROBOT (ssh): pick the mode the test needs
+~/stretch2pillbottlesort/scripts/run_robot.sh                # perception: head camera, throttle, motion (no claw, no lidar)
+~/stretch2pillbottlesort/scripts/run_robot.sh grasp --check  # + claw camera + grasp_server; --check = camera check first
+~/stretch2pillbottlesort/scripts/run_robot.sh demo           # Friday demo + its tests (skill nodes on the laptop)
+~/stretch2pillbottlesort/scripts/run_robot.sh t2             # bottle_tracking T2 sweep (old T2)
+
+# LAPTOP: one test, several, or a suite, back to back
+~/stretch2pillbottlesort/scripts/run_laptop.sh distance
+~/stretch2pillbottlesort/scripts/run_laptop.sh perception    # cameras detector distance range bin orientation
+~/stretch2pillbottlesort/scripts/run_laptop.sh grasping      # gripper_vision gripper plan grasp t1b_orient
+~/stretch2pillbottlesort/scripts/run_laptop.sh friday        # t2 grip grip_orient t1a t1b demo
+~/stretch2pillbottlesort/scripts/run_laptop.sh --list        # every test + the robot mode it needs
+```
+
+For each test, `run_laptop.sh` says which robot mode it needs, waits for Enter (s = skip, q = quit), starts that
+test's perception nodes, runs the tester, stops the nodes, and prints a summary at the end. Ctrl+C stops only the
+current tester. Node logs go to `~/pill_tests/run_logs/`.
+
+## Head camera check + backup plan
+
+Before any test, on the robot (robot.launch.py stopped):
+
+```bash
+ros2 run pill_bottle_nodes check_camera          # 60 s; --seconds 180 longer; --running if robot.launch.py is up
+```
+
+It checks the camera is on USB, runs it for 60 s the way `robot.launch.py` does, then tests the throttles in order:
+Prof. Martinson's `synchronized_throttle_node` (remapped to the aligned depth), then our C++ `rgbd_throttle` if
+it's built, then ours in Python (`camera_throttle`). His crashes with `bad_weak_ptr` until you install the fix in
+`ros2_ws/prof_synchronized_throttle_fix/` (README there: 3 copies and a rebuild).
+The one that works is saved, and `robot.launch.py` (default `throttle:=auto`) uses it. PASS = start
+`robot.launch.py`. FAIL = it says why and what to try: charger in square mode, power cycle and reseat the head
+camera cable, `head_camera:=low`, `claw:=false`. `scripts/run_robot.sh <mode> --check` runs it first for you.
+The D435i's Motion Module (gyro/accelerometer) hardware error knocked the camera off USB on Dec 2; the default
+`head_camera:=light` turns those sensors off and runs at 15 fps.
+
+Backup if the camera fails on demo day: record a bag while it works, then replay it into the laptop's perception
+nodes (YOLO, distance, orientation, bin) without the camera.
+
+```bash
+# robot, with robot.launch.py running and bottles in view (a few short bags: upright, lying, in the bin)
+ros2 bag record -o ~/bags/upright /camera_throttled/color/image_raw /camera_throttled/aligned_depth_to_color/image_raw /camera_throttled/color/camera_info /tf /tf_static /joint_states
+# laptop (copy the bag over with scp first), instead of robot.launch.py
+ros2 bag play ~/bags/upright --loop
+ros2 launch pill_bottle_nodes laptop.launch.py stage:=distance      # then the tester as usual
+```
 
 ## Camera topics
+
+Prof. Martinson's `synchronized_throttle_node` crashes at start on this robot (`std::bad_weak_ptr`, a bug in that
+node). Until it's fixed, `robot.launch.py` starts our stand-in, `camera_throttle`, which publishes the same
+`/camera_throttled/...` topics (2 matched sets a second; `throttle_rate_hz:=` to change). `throttle:=prof` tries
+his again.
 
 All in `pill_bottle_nodes/topics.py`. Check the real names once on the robot: `ros2 topic list | grep throttled`.
 The code expects `/camera_throttled/color/image_raw`, `/camera_throttled/aligned_depth_to_color/image_raw` and

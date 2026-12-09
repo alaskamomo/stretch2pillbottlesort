@@ -131,6 +131,11 @@ PLANNER_SETTINGS = {
     "drop_pitch": -0.9,            # wrist pitch for the drop-claw grab (rad, negative = down, about -52 deg)
     "wrist_pitch_length": 0.16,    # wrist pitch joint to the grasp center (m), measured by calibrate_arm
     "drop_min_z": 0.06,            # keep the grasp center at least this high off the surface (m)
+    # Which base moves the planner may ask for: "all" (turn and drive), "rotate" (turn in place only: the Friday
+    # demo) or "none". With "rotate", a bottle the arm can't reach after turning is reported as "would move up
+    # X m" / "would back up X m" instead of a drive (plan_turn_only).
+    "base_moves": "all",
+    "turn_line_tol": 0.03,         # turn-only: bottle within this of the arm line (along the base) = lined up (m)
 }
 
 GRAB_NAMES = {"normal": "normal grab (wrist straight, side grab low on the bottle)",
@@ -189,6 +194,8 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     g0: grasp center at yaw 0 (grasp_center_at_yaw0). p: dict of settings (see grasp_planner node).
     Returns a dict matching PlanGrasp.Response fields.
     """
+    if str(p.get("base_moves", "all")).lower() in ("rotate", "none", "false"):
+        return plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p)
     bx, by, bz = bottle
     if orientation != "upright":
         orientation = "lying"                  # two grabs only: tilted bottles are handled like knocked-over ones
@@ -282,6 +289,70 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
                message=(("Drop the claw (wrist tilted down): " if grab == "drop_claw" else "Normal grab: ")
                         + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
                         f"({p['grasp_depth'] * 100:.0f} cm past the end caps), base {dx:+.3f} m."))
+    return out
+
+
+def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
+    """Like plan_grasp, but the base may only TURN IN PLACE (p["base_moves"] == "rotate"), or not move at all
+    ("none"). The arm reaches out along -y from x = g0[0]; turning swings the bottle around the base center, so the
+    turn puts it at (g0[0], -sqrt(r^2 - g0[0]^2)). If the arm can't reach it there, the plan fails and says how far
+    the base WOULD have to move up (or back up), so T1a can report it and the demo skips that bottle."""
+    bx, by, bz = bottle
+    orient = "upright" if orientation == "upright" else "lying"
+    grab, pitch, gz, lift_grasp, extra = choose_grab(orient, surface_z, lift, g0, p)
+    out = dict(success=True, next_step="reach", base_rotate=0.0, base_translate=0.0, lift_clear=0.0,
+               lift=0.0, arm_pregrasp=0.0, arm_grasp=0.0, wrist_yaw=0.0, wrist_pitch=0.0, grab=grab,
+               grasp_depth=0.0, message="")
+    can_turn = str(p.get("base_moves", "rotate")).lower() == "rotate"
+    ax = g0[0]
+    r = math.hypot(bx, by)
+    if r <= abs(ax) + 0.02:
+        back = abs(ax) + p["arm_min_grasp"] + abs(g0[1]) - r
+        out.update(success=False, next_step="drive_base", base_translate=-back,
+                   message=f"Too close (it's under/next to the base): would back up about {back:.2f} m to grab it.")
+        return out
+    y_line = -math.sqrt(r * r - ax * ax)             # where the turn puts it: on the arm line, arm side
+    turn = wrap(math.atan2(by, bx) - math.atan2(y_line, ax))
+
+    arm_tips = ext + (g0[1] - y_line) + extra        # end caps at the bottle's center, after the turn
+    arm_grasp = arm_tips + p["grasp_depth"]          # bottle in the middle of the fingers
+    if arm_grasp > p["arm_max"]:
+        d = arm_grasp - p["arm_max"]
+        out.update(success=False, next_step="drive_base", base_translate=d,
+                   message=(f"Out of reach: the arm would need {arm_grasp:.2f} m (max {p['arm_max']:.2f}). "
+                            f"It would have moved up about {d:.2f} m toward it to grab it (base driving is off)."))
+        return out
+    if arm_tips < p["arm_min_grasp"]:
+        d = p["arm_min_grasp"] - arm_tips
+        out.update(success=False, next_step="drive_base", base_translate=-d,
+                   message=f"Too close for the arm: would back up about {d:.2f} m to grab it (base driving is off).")
+        return out
+    if orient == "lying":
+        off = _axis_off_arm(wrap(axis_yaw - turn))
+        if off > math.radians(p["lying_align_deg"]):
+            out.update(success=False, next_step="drive_base", base_translate=0.0,
+                       message=(f"Knocked over with its axis {math.degrees(off):.0f} deg off the arm line (limit "
+                                f"{p['lying_align_deg']:.0f}); turning can't line it up, it would drive to the spot "
+                                "beside it. Turn the bottle to run along the arm."))
+            return out
+    if not (p["lift_min"] <= lift_grasp <= p["lift_max"]):
+        out.update(success=False, message=f"Grasp needs lift {lift_grasp:.2f} m, outside {p['lift_min']}-{p['lift_max']} m.")
+        return out
+    if abs(bx - ax) > p.get("turn_line_tol", 0.03) or by > 0:
+        if not can_turn:
+            out.update(success=False, next_step="rotate_base", base_rotate=turn,
+                       message=f"Needs a {math.degrees(turn):+.0f} deg turn and base moves are off.")
+            return out
+        out.update(next_step="rotate_base", base_rotate=turn,
+                   message=f"Turning the base {math.degrees(turn):+.0f} deg so the arm faces the bottle.")
+        return out
+    out.update(lift_clear=min(lift_grasp + p["safe_clearance"], p["lift_max"]), lift=lift_grasp,
+               arm_pregrasp=max(0.0, arm_tips - p["pregrasp_gap"]), arm_grasp=arm_grasp,
+               grasp_depth=p["grasp_depth"], wrist_yaw=0.0, wrist_pitch=pitch,
+               message=(("Drop the claw (raise it over the bottle, wrist tilted down): " if grab == "drop_claw"
+                         else "Normal grab (middle of the claw): ")
+                        + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
+                        f"({p['grasp_depth'] * 100:.0f} cm past the end caps)."))
     return out
 
 

@@ -59,3 +59,16 @@ Model training: `training/orientation_classifier_colab.ipynb`.
 - Bin behind the robot can't be seen without turning the base, so the plan says "search after the grab"
 - Raised bottles get low confidence (retrained in v11; check)
 - The orientation model file has to be on the laptop (`~/pill_bottle_robot/orientation_cls.pt`), not only the robot
+
+
+## Update Dec 7: demo version (turn only)
+Program: `ros2 run pill_bottle_nodes t1a_plan` (`./run_laptop.sh t1a`, robot `./run_robot.sh demo`). Logs as **T1a**.
+- Enter how many bottles are out, and the bins (1, or 0 on purpose).
+- Head sweep: each new bottle is printed as it's found, then the bin. Coordinates of the bin and every bottle are printed.
+- Plan for each bottle, farthest from the bin first. Nothing moves but the head:
+  - upright: turn X deg, then a **normal grab** (bottle in the middle of the claw)
+  - knocked over: turn X deg, then **drop the claw** (claw raised a little above the bottle, wrist tilted down onto it)
+  - out of the arm's reach after turning: "OUT OF RANGE: it would have moved up X m to grab it"
+  - on the floor: the grab it would use, and whether it would need to back up ("would back up X m")
+- SUCCESS = right number of bottles, the bin as expected, and you say the plans look right. Too few = NOT_FOUND;
+  extra bottle or a bin when you said none = FALSE_POSITIVE.

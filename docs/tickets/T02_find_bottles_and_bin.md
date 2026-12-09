@@ -45,3 +45,11 @@ detections (touching bottles merged, a far bottle), not bin errors.
 - Bin farther than ~2 m: bottles inside are too small to detect
 - `bin_radius_m` must match the bin (half its width)
 - Other boxes or containers in the room may look like the bin
+
+
+## Update Dec 7: new T2 program
+`ros2 run pill_bottle_nodes t2_count` (`./run_laptop.sh t2`; the old bottle_tracking one is `t2_track`). Logs as **T2**.
+Before each trial, enter how many bottles are out and how many bins (1 unless you took it away on purpose). It
+sweeps the head pan by pan, notes each bottle as it finds it, keeps going all the way round (to catch extra or false
+bottles), then the bin, and prints all the coordinates. SUCCESS = count matches and the bin is as expected. No bin out
+on purpose and none reported is a SUCCESS. Too few = NOT_FOUND; extra = FALSE_POSITIVE.

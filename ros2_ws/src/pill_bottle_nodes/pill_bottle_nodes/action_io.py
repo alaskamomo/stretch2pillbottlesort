@@ -178,6 +178,21 @@ class ActionIO:
                              self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0, p,
                              max_moves=int(self.p.get("max_base_moves", 10)))
 
+    def drive_toward(self, xyz_odom, keep_m=0.65, max_m=0.40):
+        """Turn to face a spot and drive up so it's keep_m from the base center (at most max_m). Arm in and down
+        first. Returns how far it drove (0 if it was already close)."""
+        from .world import to_robot
+        rel = to_robot(self.pose(), xyz_odom[:2])
+        d = min(math.hypot(rel[0], rel[1]) - keep_m, max_m)
+        if d < 0.05:
+            return 0.0
+        self._ok_to(f"drive up {d:.2f} m")
+        self.tm.stow_for_base()
+        self.tm.move("lift down (out of the camera's view)", joint_lift=float(self.s.get("look_lift", 0.25)))
+        self.tm.move("turn to face it", rotate_mobile_base=math.atan2(rel[1], rel[0]))
+        self.tm.move(f"drive up {d:.2f} m", translate_mobile_base=d)
+        return d
+
     def bin_reach(self, bin_item, drop_clearance=0.08):
         """Can the arm get over the bin from here, turning only? -> (ok, metres it would have to move up, reason).
         Same plan as the drop (bottle bottom drop_clearance over the rim, arm to the bin's center)."""

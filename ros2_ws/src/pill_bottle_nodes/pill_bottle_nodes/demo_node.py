@@ -102,6 +102,18 @@ def _log(tm, test_id, name, outcome, cond, metrics, notes=""):
         logger.log(outcome, cond, metrics, notes=notes)
 
 
+def reset_pose(tm, st=None):
+    """Before every run (and every trial): arm in, wrist stowed, lift down out of the head camera's view, claw
+    open, head back to its default (straight ahead, level)."""
+    if st:
+        st.say("Resetting: arm in and down out of the camera's view, wrist stowed, head to its default.")
+    tm.move("reset: arm in", wrist_extension=0.0)
+    tm.move("reset: stow the wrist", joint_wrist_yaw=tm.p["wrist_stow"], joint_wrist_pitch=0.0)
+    tm.move("reset: lift down", joint_lift=float(tm.p.get("look_lift", 0.25)))
+    tm.move("reset: open the claw", gripper_aperture=float(tm.p.get("gripper_open", 0.10)))
+    tm.move("reset: head to default", joint_head_pan=0.0, joint_head_tilt=0.0)
+
+
 def _go(name, fn):
     tm, st, io = _setup(name)
     from .testers_world import _run
@@ -131,7 +143,7 @@ def _demo(tm, st, io, test_id, act):
     folder = os.path.join(OUT, f"{test_id}_{stamp()}")
     outcome = "ERROR"
     try:
-        tm.stow_for_base()
+        reset_pose(tm, st)
         if act:                          # demo / T1b: each bottle (and its neighbours) is dealt with as it's found
             demo.hunt()
             if demo.mem.bin() is not None:
@@ -159,6 +171,10 @@ def _demo(tm, st, io, test_id, act):
     finally:
         _save(folder, demo, {k: v for k, v in demo.plans.items()})
         st.end(outcome)
+        try:
+            reset_pose(tm, st)                      # leave it ready for the next run
+        except Exception as e:
+            print(f"(couldn't reset at the end: {e})")
     c = demo.counts()
     m = {"bottles_expected": n, "bottles_seen": c["bottles_seen"], "extra_bottles": c["extra_bottles"],
          "in_bin_expected": inside, "in_bin_seen": c["bottles_already_in_bin"],
@@ -201,7 +217,7 @@ def _t2(tm, st, io):
     if not tm.c.wait_joints():
         print("No /joint_states. Start the robot first.")
         return
-    tm.stow_for_base()
+    reset_pose(tm, st)
     for trial in range(1, int(tm.p["trials"]) + 1):
         print(f"\n--- T2 trial {trial} (q to stop) ---")
         got = _three_questions()
@@ -209,6 +225,8 @@ def _t2(tm, st, io):
             break
         n, bins, inside = got
         cond = _label(n, bins, inside)
+        if trial > 1:
+            reset_pose(tm, st)
         st.start(f"T2_{cond}")
         demo = Demo(io, n, bins, {**tm.p, "full_sweep": True}, st.say)
         t0 = time.time()
@@ -253,7 +271,7 @@ def _grip(tm, st, io, orient):
     if not tm.c.wait_joints():
         print("No /joint_states. Start the robot first.")
         return
-    tm.stow_for_base()
+    reset_pose(tm, st)
     for trial in range(1, int(tm.p["trials"]) * len(conds) + 1):
         cond = ask_line(f"\nTrial {trial}: what's out? ({' / '.join(conds)}; none = no bottle on purpose; q = quit)",
                         conds[(trial - 1) % len(conds)])
@@ -319,7 +337,7 @@ def _grip(tm, st, io, orient):
         st.end(outcome)
         _log(tm, tid, name, outcome, cond, m)
         demo.mem.save(os.path.join(OUT, f"{tid}_{stamp()}_world.json"))
-        tm.stow_for_base()
+        reset_pose(tm, st)
 
 
 def test_grip_see():

@@ -33,6 +33,8 @@ ROBOT_WORLD_SETTINGS = {
     "reacquire_m": 0.35,           # a bottle within this of where it should be is the same bottle
     "pick_attempts": 3,
     "base_moves": "all",
+    "look_lift": 0.25,             # lift (m) to lower the arm to before a look, so it isn't in the head camera's view
+    "holding_look_lift": 0.45,     # ...the same while holding a bottle (it hangs below the claw: keep it off the base)
     "drive_up_max_m": 0.40,        # turn-only mode: a bottle or the bin just out of the arm's reach -> turn to face it,
                                    # drive up this far at most (in total), then replan. 0 = never drive
     "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear
@@ -64,7 +66,28 @@ class RosIO:
     def pose(self):
         return pose_from_matrix(self.c.matrix("odom", "base_link"))
 
+    def holding(self):
+        """True if the claw is closed on something (motor effort), so the arm must not be moved around."""
+        try:
+            _f, e = self.c.finger()
+        except AttributeError:
+            return False
+        return e is not None and abs(e) >= self.p.get("grip_effort_min", 3.0)
+
+    def clear_view(self):
+        """Arm in and lift down, below the head camera's view, before EVERY look (Dec 9: the raised arm hid the
+        bottle and it was 'lost'). Holding a bottle: arm in, lift only down to holding_look_lift so the bottle
+        hanging from the claw stays clear of the base. (The one time the arm is meant to be in view is the
+        "hold it up to the head camera" check, which doesn't go through here.)"""
+        j = self.c.joints
+        low = self.s["holding_look_lift"] if self.holding() else self.s["look_lift"]
+        if j.get("wrist_extension", 0.0) > 0.02:
+            self.tm.move("arm in (out of the camera's view)", wrist_extension=0.0)
+        if j.get("joint_lift", 0.0) > low + 0.03:
+            self.tm.move("lift down (out of the camera's view)", joint_lift=low, joint_wrist_pitch=0.0)
+
     def head(self, pan, tilt):
+        self.clear_view()
         pan = max(-4.0, min(1.7, pan))
         self.tm.move("look", joint_head_pan=pan, joint_head_tilt=max(-1.5, min(0.5, tilt)))
 
@@ -220,7 +243,19 @@ class RosIO:
         """Turn-only mode, something just out of reach: turn the front of the base to face it and drive up need_m
         (+3 cm), within drive_up_max_m in total and never closer than stand_off_m. True if it drove."""
         r = math.hypot(rel_xy[0], rel_xy[1])
-        d = min(need_m + 0.03, r - self.s["drive_stand_off_m"], self.s["drive_up_max_m"] - self._driven)
+        left = self.s["drive_up_max_m"] - self._driven
+        if need_m < 0:                                # too close (a bottle on the floor next to the base): back up
+            d = min(-need_m + 0.03, left)
+            if d < -need_m:
+                self.say(f"   {what} is too close and backing up {-need_m:.2f} m isn't allowed (max "
+                         f"{self.s['drive_up_max_m']:.2f} m); skipping it")
+                return False
+            self.say(f"   {what} is too close: turning to face it and backing up {d:.2f} m, then replanning")
+            self.rotate(math.atan2(rel_xy[1], rel_xy[0]))
+            self.translate(-d)
+            self._driven += d
+            return True
+        d = min(need_m + 0.03, r - self.s["drive_stand_off_m"], left)
         if need_m <= 0 or d < need_m:
             self.say(f"   {what} is {need_m:.2f} m out of reach and driving up that far isn't allowed "
                      f"(max {self.s['drive_up_max_m']:.2f} m total, stay {self.s['drive_stand_off_m']:.2f} m away); skipping it")
@@ -241,7 +276,7 @@ class RosIO:
                 raise RuntimeError("grasp_planner isn't running")
             self.say(f"   plan [{plan.next_step}]: {plan.message}")
             if (not plan.success and base_mode(self.s) == "rotate" and plan.next_step == "drive_base"
-                    and plan.base_translate > 0):
+                    and plan.base_translate != 0):
                 if not self.drive_up((st.position.x, st.position.y), plan.base_translate, "the bottle"):
                     return None, st, plan.message
                 st = self.reacquire(target)

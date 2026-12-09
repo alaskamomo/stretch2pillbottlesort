@@ -46,9 +46,14 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         if outcome in ("held", "slipping"):
             break
         grasp.release(c, plan, p, move)
+        before = st.orientation
         st = io.reacquire(io.to_odom(st))
         if st is None:
             return dict(out, status="missing", why="lost it after a missed grab")
+        if (st.orientation == "upright") != (before == "upright"):
+            say(f"   the bottle is {'upright' if st.orientation == 'upright' else 'knocked over'} now (was "
+                f"{'upright' if before == 'upright' else 'knocked over'}): replanning the grab for that")
+        out["orientation"] = st.orientation
     else:
         return dict(out, status="missed", why=f"{n} grabs missed")
 

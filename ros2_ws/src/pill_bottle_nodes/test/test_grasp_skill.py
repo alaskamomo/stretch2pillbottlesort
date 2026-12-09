@@ -144,3 +144,15 @@ def test_mission_hands_driving_to_the_navigator():
     assert m._execute([("rotate", math.pi), ("translate", 0.5)]) and m.stats["drives"] == 4
     m.back_up()                                # navigator refuses: something behind
     assert io.calls[-1] == ("translate", -m.s["bin_backup_m"])
+
+
+def test_knocked_over_between_grabs_is_said_and_replanned():
+    tm = FakeTM([0.5, 8.0])                                   # first grab misses, second holds
+    said = []
+    tm.say = said.append
+    io = FakeIO()
+    states = iter([state(), SimpleNamespace(orientation="lying", position=SimpleNamespace(x=0.6, y=-0.3, z=0.02))])
+    io.reacquire = lambda xyz: next(states)
+    r = grasp_skill.pick(io, tm, {"id": "b1", "xyz": (1.0, 2.0, 0.05)}, read_label=False, attempts=3)
+    assert r["status"] == "picked" and r["orientation"] == "lying"
+    assert any("knocked over now" in t and "replanning" in t for t in said)

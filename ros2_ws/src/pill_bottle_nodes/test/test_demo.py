@@ -248,7 +248,7 @@ def test_bottle_already_in_the_bin_counts_and_is_left_there():
     c = d.survey()
     assert c["bottles_seen"] == 3 and c["bottles_already_in_bin"] == 1 and c["bottles_out"] == 2
     assert c["bottles_ok"] and c["bin_ok"]
-    assert any("already in the bin" in ln for ln in lines)
+    assert any("Pill bottle #1 spotted in bin at" in ln for ln in lines)
     d.act()
     d.final_check()
     assert io.in_bin == 3 and d.outcome() == "SUCCESS"
@@ -353,3 +353,69 @@ def test_stops_if_it_cant_drop_the_bottle_it_holds():
     d = Demo(io, 2, 1, say=lines.append)
     d.hunt()
     assert len(io.picked) == 1 and any("STOPPING" in ln for ln in lines)
+
+
+class BinIO(FakeIO):
+    """Robot that can drive up and aim at a spot; bottles near the bin center are IN it."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.drove = []
+
+    def look(self, pan, tilt=0.0):
+        out = []
+        for kind, x, e in super().look(pan):
+            if kind == "bottle":
+                e = dict(e, in_bin=bool(self.bin) and math.hypot(x[0] - self.bin[0], x[1] - self.bin[1]) < 0.12)
+            out.append((kind, x, e))
+        return out
+
+    def look_near(self, xyz, r):
+        return [o for o in self.look(math.atan2(xyz[1], xyz[0])) if math.hypot(o[1][0] - xyz[0], o[1][1] - xyz[1]) <= r]
+
+    def drive_toward(self, xyz, keep, max_m):
+        self.drove.append(xyz)
+        return 0.2
+
+
+def test_t1b_drives_up_to_the_bin_and_lists_whats_in_it_before_picking():
+    io = BinIO([(0.0, -0.6, 0.76), (0.62, -0.42, 0.80)], bin_xyz=(0.6, -0.4, 0.85))
+    io.in_bin = 1
+    lines = []
+    d = Demo(io, 2, 1, say=lines.append)
+    d.hunt()
+    d.final_check()
+    text = "\n".join(lines)
+    assert io.drove and "Drove up 0.20 m to the bin" in text
+    assert "Pill bottle #1 spotted in bin at: (+0.62, -0.42, +0.80) m" in text
+    assert text.index("spotted in bin") < text.index("[1]")              # checked the bin before picking anything
+    assert io.picked == ["b0"] and d.outcome() == "SUCCESS"
+
+
+def test_lost_bottle_is_found_on_the_floor():
+    class IO(BinIO):
+        def look(self, pan, tilt=0.0):
+            # a bottle on the floor only shows up with the camera tilted down
+            return [o for o in super().look(pan, tilt) if o[0] != "bottle" or o[1][2] > 0.1 or tilt < -0.5]
+    io = IO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85), moved={"b0": (0.3, -0.5, 0.02)})   # knocked onto the floor
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.hunt()
+    assert any("found it at (+0.30, -0.50, +0.02)" in ln for ln in lines)
+    assert io.in_bin == 1
+
+
+def test_reset_pose_puts_everything_back():
+    from pill_bottle_nodes.demo_node import reset_pose
+
+    class TM:
+        p = {"wrist_stow": 3.0, "look_lift": 0.25, "gripper_open": 0.10}
+        moves = []
+
+        def move(self, label, **j):
+            self.moves.append(j)
+    tm = TM()
+    reset_pose(tm)
+    got = {k: v for m in tm.moves for k, v in m.items()}
+    assert got == {"wrist_extension": 0.0, "joint_wrist_yaw": 3.0, "joint_wrist_pitch": 0.0, "joint_lift": 0.25,
+                   "gripper_aperture": 0.10, "joint_head_pan": 0.0, "joint_head_tilt": 0.0}
+    assert list(tm.moves[0]) == ["wrist_extension"]            # arm in first, then everything else

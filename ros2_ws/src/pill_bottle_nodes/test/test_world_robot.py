@@ -448,3 +448,60 @@ def test_turn_only_drop_gives_up_when_the_bin_is_far():
     c.msgs["detections"] = None
     assert not io.drop({"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30})
     assert not any("translate_mobile_base" in m[1] for m in tm.moves)
+
+
+def test_every_look_clears_the_arm_out_of_the_camera_view():
+    io, c, tm = make_io()
+    c.joints.update(wrist_extension=0.3, joint_lift=0.8)
+    io.head(0.0, -0.4)
+    labels = [m[0] for m in tm.moves]
+    assert labels[:3] == ["arm in (out of the camera's view)", "lift down (out of the camera's view)", "look"]
+    assert tm.moves[1][1]["joint_lift"] == pytest.approx(0.25)
+
+
+def test_holding_a_bottle_the_arm_only_goes_down_to_the_holding_height():
+    io, c, tm = make_io()
+    c.joints.update(wrist_extension=0.0, joint_lift=0.9)
+    c.finger = lambda: (-0.03, -8.0)                       # claw closed on a bottle
+    io.head(0.0, -0.4)
+    lift = [m[1]["joint_lift"] for m in tm.moves if "joint_lift" in m[1]]
+    assert lift == [pytest.approx(0.45)]
+
+
+def test_arm_already_down_and_in_no_extra_moves():
+    io, c, tm = make_io()
+    c.joints.update(wrist_extension=0.0, joint_lift=0.25)
+    io.head(0.0, -0.4)
+    assert [m[0] for m in tm.moves] == ["look"]
+
+
+def test_bottle_too_close_backs_up_and_replans():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    st = SimpleNamespace(orientation="upright", position=SimpleNamespace(x=0.05, y=-0.2, z=0.04))
+    plans = iter([SimpleNamespace(success=False, next_step="drive_base", base_translate=-0.10, message="too close"),
+                  SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
+    c.plan = lambda s: next(plans)
+    io.reacquire = lambda target: st
+    io.to_odom = lambda s: (0.05, -0.2, 0.04)
+    plan, st2, why = io.reach_plan(st)
+    assert plan is not None and plan.next_step == "reach"
+    drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert drives == [pytest.approx(-0.13)]                  # backed up 10 cm + 3 cm margin
+
+
+def test_bottle_just_out_of_reach_drives_up_and_replans():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    st = SimpleNamespace(orientation="upright", position=SimpleNamespace(x=0.9, y=0.1, z=0.75))
+    plans = iter([SimpleNamespace(success=False, next_step="drive_base", base_translate=0.12, message="out of reach"),
+                  SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
+    c.plan = lambda s: next(plans)
+    io.reacquire = lambda target: st
+    io.to_odom = lambda s: (0.9, 0.1, 0.75)
+    plan, _, _ = io.reach_plan(st)
+    assert plan is not None
+    drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert drives == [pytest.approx(0.15)]

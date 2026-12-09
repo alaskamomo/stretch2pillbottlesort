@@ -26,6 +26,7 @@ DEMO_SETTINGS = {
     "look_pans_deg": [30.0, 0.0, -30.0, -60.0, -90.0, -120.0, -150.0],
     # bottles still missing after the table-height sweep: sweep again with the camera tilted down at the floor
     "floor_tilt": -0.85,
+    "bin_check_keep_m": 0.65,      # T1b / demo: drive up until the bin is this far from the base center to look in it
     "close_look_deg": 15.0,        # after a new bottle: look this far either side of that pan, and right at it
     "close_look_radius_m": 0.6,    # ...and take everything within this of it
     "pick_tries": 3,               # grabs per bottle (grasp_server retries inside one PickBottle goal)
@@ -104,7 +105,8 @@ class Demo:
             if it["id"] not in before:
                 self.mem.set_status(it["id"], "already_in_bin")
                 if not quiet:
-                    self.note(f"Bottle already in the bin at {xyz_text(it['xyz'])}")
+                    k = len(self.bottles(("already_in_bin",)))
+                    self.note(f"Pill bottle #{k} spotted in bin at: {xyz_text(it['xyz'])}")
             elif it.get("status") == "seen":
                 self.mem.set_status(it["id"], "already_in_bin")
             return None
@@ -267,9 +269,23 @@ class Demo:
         if getattr(self, "bin_checked", False) or self.mem.bin() is None:
             return
         self.bin_checked = True
-        n = self.io.count_in_bin(self.mem.bin())
-        self.bin_start = n or 0
-        self.note(f"Checked the bin first: the head camera sees {'?' if n is None else n} bottle(s) already in it.")
+        b = self.mem.bin()
+        if hasattr(self.io, "drive_toward"):
+            d = self.io.drive_toward(b["xyz"], self.s["bin_check_keep_m"], float(self.s.get("drive_up_max_m", 0.4)))
+            if d:
+                self.note(f"Drove up {d:.2f} m to the bin to look inside it.")
+        n = self.io.count_in_bin(b)
+        before = len(self.bottles(("already_in_bin",)))
+        if hasattr(self.io, "look_near"):        # where the bottles in the bin are
+            self._look_and_take([o for o in self.io.look_near(b["xyz"], self.s["bin_radius_m"] + 0.10)
+                                 if o[0] == "bottle"])
+        located = len(self.bottles(("already_in_bin",)))
+        self.bin_start = max(n or 0, located)
+        self.note(f"Checked the bin first: {self.bin_start} pill bottle(s) in it"
+                  + (f" (head camera count {n})" if n is not None and n != located else "") + ".")
+        if located == before and located:
+            for i, it in enumerate(self.bottles(("already_in_bin",)), 1):
+                self.note(f"Pill bottle #{i} spotted in bin at: {xyz_text(it['xyz'])}")
         self._bin_reach()
 
     def _bin_reach(self):
@@ -441,8 +457,10 @@ class Demo:
     def relocate(self, it):
         """The bottle moved: look around again and take the nearest new bottle as this one. True if found."""
         known = {b["id"] for b in self.bottles()}
-        for pan in [math.radians(p) for p in self.s["look_pans_deg"]]:
-            for kind, xyz, extra in self.io.look(pan):
+        views = [(math.radians(p), 0.0) for p in self.s["look_pans_deg"]] + \
+                [(math.radians(p), self.s["floor_tilt"]) for p in self.s["look_pans_deg"]]   # table, then the floor
+        for pan, tilt in views:
+            for kind, xyz, extra in (self.io.look(pan, tilt) if tilt else self.io.look(pan)):
                 if kind != "bottle" or self.in_bin(xyz):
                     continue
                 other = self.mem.observe("bottle", xyz, **(extra or {}))

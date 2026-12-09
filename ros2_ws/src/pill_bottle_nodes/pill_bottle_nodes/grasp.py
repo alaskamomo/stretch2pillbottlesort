@@ -11,6 +11,8 @@ GRASP_SETTINGS = {
     # both times). Only the motor EFFORT tells them apart (about -0.1 empty, -6.6 on the bottle).
     "grip_effort_min": 3.0,       # |effort| at or above this after closing = holding something (test_gripper prints it)
     "effort_drop_frac": 0.5,      # |effort| falling below this fraction of the closing effort while lifted = slipping
+    "close_watch_s": 1.0,         # after closing, watch the effort this long and use the PEAK (one late reading
+                                  # after the driver relaxes read as "missed" while it was holding, Dec 9)
     "lift_test": 0.05,            # lift this much after closing to test the grip
     "hold_test_s": 3.0,           # watch the finger this long while lifted
     "use_gripper_refine": False,  # claw-camera nudge before the final reach: off, the head camera plan is used.
@@ -62,8 +64,25 @@ def refine(c, s, move, say, log):
         move(f"correct the base {corr * 100:+.1f} cm", translate_mobile_base=corr)
 
 
-def close_and_check(c, plan, s, move, say, log, tag=""):
-    """Final reach, close, and test the grip with a small lift. Returns 'held', 'slipping', 'dropped' or 'missed'."""
+def close_and_check(c, plan, s, move, say, log, tag="", confirm=None):
+    """Final reach, close, and test the grip with a small lift. Returns 'held', 'slipping', 'dropped' or 'missed'.
+    confirm(): optional camera check (bottle in the claw?). The effort alone is never trusted to say "no bottle":
+    when it reads low, the camera decides (Dec 9: it was holding the bottle and said it wasn't)."""
+
+    def camera_says_held(why):
+        if confirm is None:
+            return False
+        say(f"   effort says {why}; checking with the head camera...")
+        try:
+            ok = bool(confirm())
+        except Exception as e:                       # a failed check never stops the run
+            say(f"   (camera check failed: {e})")
+            return False
+        log["camera_confirmed"] = ok
+        say("   -> HELD: the head camera sees the bottle in the claw." if ok else
+            "   the head camera doesn't see a bottle in the claw either.")
+        return ok
+
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if c.snapshot("claw_image", os.path.join(OUT, f"{stamp}{tag}_claw_before_close.jpg")):
         log["claw_image"] = f"{stamp}{tag}_claw_before_close.jpg"
@@ -71,16 +90,29 @@ def close_and_check(c, plan, s, move, say, log, tag=""):
     depth = getattr(plan, "grasp_depth", 0.0)
     move(f"reach in to {arm:.3f} m (bottle {depth * 100:.0f} cm past the end caps, mid-finger)", wrist_extension=arm)
     move("close the claw", gripper_aperture=s["gripper_squeeze"])
-    time.sleep(0.5)
-    f_closed, e_closed = c.finger()
-    log.update(finger_closed=_r(f_closed), effort_closed=_r(e_closed))
-    say(f"   closed: finger {_fmt(f_closed)} rad, effort {_fmt(e_closed)}")
-    if e_closed is None:
+    time.sleep(0.2)
+    f_closed, e_closed, peak = None, None, None
+    end = time.time() + s.get("close_watch_s", 1.0)
+    while True:
+        f, e = c.finger()
+        if f is not None:
+            f_closed = f
+        if e is not None:
+            e_closed = e
+            peak = abs(e) if peak is None else max(peak, abs(e))
+        if time.time() >= end:
+            break
+        time.sleep(0.1)
+    log.update(finger_closed=_r(f_closed), effort_closed=_r(e_closed), effort_peak=_r(peak))
+    say(f"   closed: finger {_fmt(f_closed)} rad, effort {_fmt(e_closed)} (peak {_fmt(peak)})")
+    if peak is None:
         say("   (no gripper effort in /joint_states; can't judge the grip, assuming held)")
         return "held"
-    grip = abs(e_closed)
+    grip = peak
     if grip < s["grip_effort_min"]:
-        say(f"   -> MISSED: effort {grip:.1f} is below {s['grip_effort_min']:.1f}, so the claw closed on nothing.")
+        if camera_says_held(f"{grip:.1f} (below {s['grip_effort_min']:.1f})"):
+            return "held"
+        say(f"   -> MISSED: effort {grip:.1f} is below {s['grip_effort_min']:.1f} and no bottle in the claw.")
         return "missed"
 
     lift_to = min(plan.lift + s["lift_test"], s["lift_max"])
@@ -92,13 +124,15 @@ def close_and_check(c, plan, s, move, say, log, tag=""):
         if e is not None:
             efforts.append(abs(e))
         time.sleep(0.1)
-    tail = efforts[-5:] if efforts else [grip]
-    e_end = sum(tail) / len(tail)
+    tail = sorted(efforts[-7:]) if efforts else [grip]
+    e_end = tail[len(tail) // 2]                     # median: one odd reading doesn't decide
     log.update(finger_after_lift=_r(c.finger()[0]), effort_after_lift=_r(e_end),
                effort_min_while_lifted=_r(min(efforts) if efforts else None))
     say(f"   after lifting {s['hold_test_s']:.0f} s: effort {e_end:.1f} (was {grip:.1f} when it closed)")
     if e_end < s["grip_effort_min"]:
-        say("   -> DROPPED: the effort fell to the empty level while lifting.")
+        if camera_says_held(f"{e_end:.1f} after lifting"):
+            return "held"
+        say("   -> DROPPED: the effort fell to the empty level while lifting and the camera sees no bottle.")
         return "dropped"
     if e_end < s["effort_drop_frac"] * grip:
         say("   -> SLIPPING: the grip loosened while lifted; the bottle is shifting in the claw.")

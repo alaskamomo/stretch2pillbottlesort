@@ -39,6 +39,10 @@ DEMO_SETTINGS = {
     "close_look_radius_m": 0.6,    # ...and take everything within this of it
     "pick_tries": 3,               # grabs per bottle (grasp_server retries inside one PickBottle goal)
     "replans": 1,                  # bottle not where it was -> look around and try again this many times
+    "relocate_radius_m": 0.45,     # a lost bottle is searched for within this of where it was last seen
+    "floor_below_m": 0.30,         # a spot lower than this is on the floor
+    "floor_see_min_m": 0.55,       # the head camera can't see the floor closer than this: back up first
+    "bin_inside_m": 0.10,          # camera said "not in the bin" but it's this close to the bin's center: it IS in it
     "in_bin_margin_m": 0.0,        # no camera answer: a bottle within bin_radius_m + this of the bin's center is IN it
     "floor_z": 0.10,               # a bottle whose surface is below this (m) is on the floor
     "check_each_drop": True,       # look into the bin after every drop
@@ -78,11 +82,17 @@ class Demo:
 
     # ---------- 2. looking ----------
     def in_bin(self, xyz, extra=None):
-        if extra is not None and "in_bin" in extra:      # the camera's answer: box inside the bin, behind its wall
-            return bool(extra["in_bin"])
+        if extra is not None and extra.get("in_bin"):    # the camera: box inside the bin, behind its wall
+            return True
         b = self.mem.bin()
-        return b is not None and math.hypot(xyz[0] - b["xyz"][0], xyz[1] - b["xyz"][1]) <= \
+        if b is None:
+            return False
+        # The camera can miss it (the bin's box cut off up close, Dec 9): a bottle whose spot is well inside the bin's
+        # footprint is in it. With a camera answer of "no" only the middle of the bin counts (a bottle right beside
+        # the bin's wall stays a bottle to pick).
+        r = self.s["bin_inside_m"] if extra is not None and "in_bin" in extra else \
             self.s["bin_radius_m"] + self.s["in_bin_margin_m"]
+        return math.hypot(xyz[0] - b["xyz"][0], xyz[1] - b["xyz"][1]) <= r
 
     def bottles(self, statuses=None):
         return self.mem.of_type("bottle", statuses)
@@ -514,16 +524,43 @@ class Demo:
         else:
             self.note("  dropped in the bin")
 
+    def _area_views(self, it):
+        """Where to look for a bottle that isn't quite where it was: its last spot, then the floor right under it
+        (knocked off the table), each with the head a little left and right. Backs up first if the spot is on the
+        floor too close to the robot to see."""
+        from .world import to_robot
+        x, y, z = it["xyz"]
+        floor = z < self.s["floor_below_m"]
+        rel = to_robot(self.io.pose(), (x, y))
+        if floor and math.hypot(*rel) < self.s["floor_see_min_m"] and hasattr(self.io, "back_up"):
+            d = self.s["floor_see_min_m"] - math.hypot(*rel) + 0.05
+            self.note(f"  it was on the floor {math.hypot(*rel):.2f} m from me: backing up {d:.2f} m to see it")
+            self.io.back_up(d)
+        spots = [(x, y, z)] + ([] if floor else [(x, y, 0.03)])
+        return spots
+
     def relocate(self, it):
-        """The bottle moved: look around again and take the nearest new bottle as this one. True if found."""
+        """The bottle moved (missed grab, knocked over or off the table): search the AREA where it was last seen,
+        nowhere else (Dec 9: it looked all over the room). Takes the nearest bottle there. True if found."""
         known = {b["id"] for b in self.bottles()}
-        yaw0 = self.io.pose()[2]                     # room directions: the base may turn for the floor looks
-        views = [(yaw0 + math.radians(p), 0.0) for p in self.s["look_pans_deg"]] + \
-                [(yaw0 + math.radians(p), self.s["floor_tilt"]) for p in self.s["look_pans_deg"]]   # table, then floor
-        for a, tilt in views:
-            pan = self._head_pan_for(a)
-            for kind, xyz, extra in (self.io.look(pan, tilt) if tilt else self.io.look(pan)):
-                if kind != "bottle" or self.in_bin(xyz):
+        if hasattr(self.io, "look_near"):
+            r = self.s["relocate_radius_m"]
+            seen = []
+            for spot in self._area_views(it):
+                seen = [o for o in self.io.look_near(spot, r) if o[0] == "bottle"]
+                if seen:
+                    break
+            x0, y0 = it["xyz"][0], it["xyz"][1]
+            views = [sorted(seen, key=lambda o: math.hypot(o[1][0] - x0, o[1][1] - y0))]
+        else:
+            yaw0 = self.io.pose()[2]                     # room directions: the base may turn for the floor looks
+            dirs = [(yaw0 + math.radians(p), None) for p in self.s["look_pans_deg"]] + \
+                [(yaw0 + math.radians(p), self.s["floor_tilt"]) for p in self.s["look_pans_deg"]]
+            views = (self.io.look(self._head_pan_for(a)) if t is None else self.io.look(self._head_pan_for(a), t)
+                     for a, t in dirs)                 # one look at a time: stops at the first find
+        for objs in views:
+            for kind, xyz, extra in objs:
+                if kind != "bottle" or self.in_bin(xyz, extra):
                     continue
                 other = self.mem.observe("bottle", xyz, **(extra or {}))
                 if other["id"] in known and other["id"] != it["id"]:
@@ -536,7 +573,7 @@ class Demo:
                             it[key] = other[key]
                 self.note(f"  found it at {xyz_text(it['xyz'])}; replanning")
                 return True
-        self.note("  couldn't find it anywhere")
+        self.note("  couldn't find it where it was (searched that area, the floor under it too)")
         self.mem.set_status(it["id"], "missing")
         return False
 

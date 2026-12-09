@@ -45,7 +45,13 @@ ROBOT_WORLD_SETTINGS = {
                                    # robot.launch.py base_moves:=rotate sets this on grasp_server AND grasp_planner
     "verify_pick": True,
     "drop_clearance_m": 0.08,      # bottle bottom this far above the bin rim when it lets go
-    "bin_depth_offset_m": 0.08,    # the camera sees the bin's near wall; its center is about this much farther
+    "bin_depth_offset_m": 0.10,    # bin center = its NEAR wall + this (half the bin's short side; measure yours)
+    "bin_inside_m": 0.12,
+    # Upright vs knocked over: how high the bottle's TOP is over the table right under it. Upright ~8 cm, knocked
+    # over ~4 cm (one bottle diameter). Each look prints "top N cm". If yours differ, set the cut-offs halfway:
+    #   ros2 param set /look_server upright_top_min_m 0.06     (and /grasp_server, which looks again before a grab)
+    "upright_top_min_m": 0.057,
+    "lying_top_max_m": 0.050,          # a bottle this close to the bin's center (x, y) is inside it
     "drop_wait_s": 1.0,
 }
 
@@ -113,7 +119,7 @@ class RosIO:
         info = self.c.latest("camera_info")
         return det, depth, info
 
-    def locate(self, det, depth_msg, info, kinds=("bottle", "bin")):
+    def locate(self, det, depth_msg, info, kinds=("bottle", "bin"), min_range=None):
         """[(kind, xyz_base, xyz_odom, extra)] for every bottle/bin box with enough depth points."""
         if det is None or depth_msg is None or info is None:
             return []
@@ -150,11 +156,16 @@ class RosIO:
                 strip = surface_strip_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, near)
                 surf = float(np.median(_tp(T_base_cam, strip)[:, 2])) if len(strip) >= 10 else None
                 info_b = classify_bottle(pts, radius=PLANNER_SETTINGS["bottle_radius"],
-                                         length=PLANNER_SETTINGS["bottle_length"], surface_z=surf)
+                                         length=PLANNER_SETTINGS["bottle_length"], surface_z=surf,
+                                         upright_top_min=self._param("upright_top_min_m"),
+                                         lying_top_max=self._param("lying_top_max_m"))
                 xyz = tuple(float(v) for v in info_b["center"])
                 extra.update(orientation=info_b["orientation"], tilt_deg=round(info_b["tilt_deg"]),
                              surface_z=round(info_b["surface_z"], 3), axis_yaw=round(info_b["axis_yaw"], 3),
-                             num_points=int(len(pts)))
+                             num_points=int(len(pts)),
+                             why=(f"top {info_b['top'] * 100:.1f} cm over the table" if info_b.get("top") is not None
+                                  else f"no table under it; shape {info_b.get('height', 0) * 100:.1f} cm tall, "
+                                       f"{info_b.get('width', 0) * 100:.1f} cm wide"))
                 dist_cam = math.hypot(xyz[0] - cam_xy[0], xyz[1] - cam_xy[1])
                 extra["in_bin"] = any(bottle_in_bin_box((d.x_min, d.y_min, d.x_max, d.y_max), box, dist_cam, wall)
                                       for box, wall in bins)
@@ -162,11 +173,36 @@ class RosIO:
                 xyz, rim = bin_from_points(pts, cam_xy, self.s["bin_depth_offset_m"])
                 extra.update(rim_z=round(rim, 3))
             dist = math.hypot(xyz[0], xyz[1])
-            if dist < self.s["min_range_m"] or dist > self.s["max_see_m"]:
+            if dist < (self.s["min_range_m"] if min_range is None else min_range) or dist > self.s["max_see_m"]:
                 continue
             odom = _tp(T_odom_base, [xyz])[0]
             out.append((kind, xyz, tuple(float(v) for v in odom), extra))
         return out
+
+    def _param(self, k):
+        """A setting, read LIVE from the node's parameters when it has one (ros2 param set takes effect at once)."""
+        try:
+            if self.c.has_parameter(k):
+                return self.c.get_parameter(k).value
+        except Exception:
+            pass
+        return self.s.get(k, ROBOT_WORLD_SETTINGS[k])
+
+    def bottle_in_claw(self, frames=6, near_m=0.12):
+        """Hold the claw up to the head camera and check a pill bottle is IN it (its depth points within near_m of
+        the grasp center), not just somewhere in the picture. The one time the arm is meant to be in view."""
+        p = self.tm.p
+        self.tm.move("raise the claw", joint_lift=min(p.get("hold_lift", 0.9), 1.05))
+        if abs(self.c.joints.get("joint_wrist_pitch", 0.0)) > 0.05:
+            self.tm.move("level the wrist", joint_wrist_pitch=0.0)
+        self.tm.hold_up()
+        grip = self.c.position("link_grasp_center")
+        for _ in range(frames):
+            det, depth, info = self.frame()
+            for _kind, xyz, _o, _e in self.locate(det, depth, info, kinds=("bottle",), min_range=0.0):
+                if grip is not None and math.dist(xyz, tuple(grip)[:3]) <= near_m:
+                    return True
+        return False
 
     def look(self, pan):
         self.head(pan, self.s["look_tilt"])
@@ -400,17 +436,26 @@ class RosIO:
         robot's own drop count is the main number and this is the double-check)."""
         rel = to_robot(self.pose(), bin_item["xyz"][:2])
         self.look_at_base((rel[0], rel[1], bin_item.get("rim_z", 0.2)))
+        r = self.s.get("bin_inside_m", 0.12)
         best = None
         for _ in range(5):
-            det, _, _ = self.frame(settle=False)
+            det, depth, info = self.frame(settle=False)
             if det is None:
                 continue
             bins = [d for d in det.detections if d.name == self.s["bin_class"]]
-            if not bins:
-                continue
-            b = max(bins, key=lambda d: d.confidence)
-            n = sum(1 for d in det.detections if d.name == self.s["bottle_class"] and d.confidence >= 0.25
-                    and b.x_min <= (d.x_min + d.x_max) / 2 <= b.x_max and b.y_min <= (d.y_min + d.y_max) / 2 <= b.y_max)
+            n_box = None
+            if bins:
+                b = max(bins, key=lambda d: d.confidence)
+                n_box = sum(1 for d in det.detections if d.name == self.s["bottle_class"] and d.confidence >= 0.25
+                            and b.x_min <= (d.x_min + d.x_max) / 2 <= b.x_max
+                            and b.y_min <= (d.y_min + d.y_max) / 2 <= b.y_max)
+            # Up close the bin can fill the picture and its box gets missed or cut off (Dec 9: "0 in the bin" with
+            # one in it). So also count bottles whose 3D spot is inside the bin's footprint.
+            n_pos = sum(1 for _k, xyz, _o, e in self.locate(det, depth, info, kinds=("bottle",))
+                        if e.get("in_bin") or math.hypot(xyz[0] - rel[0], xyz[1] - rel[1]) <= r)
+            n = max(n_box or 0, n_pos)
+            if n_box is None and not n_pos:
+                continue                                  # neither the bin nor a bottle in it: no answer
             best = n if best is None else max(best, n)
         return best
 

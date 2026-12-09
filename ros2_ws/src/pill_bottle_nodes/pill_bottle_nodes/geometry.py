@@ -99,7 +99,8 @@ def surface_strip_points(depth_m, box, K, near_m, band=0.20, step=2):
     return np.column_stack([(us - cx) * z / fx, (vs - cy) * z / fy, z])
 
 
-def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0, length=0.08, surface_z=None):
+def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0, length=0.08, surface_z=None,
+                    upright_top_min=0.057, lying_top_max=0.050):
     """Classify a bottle from its visible points in base_link (z up).
 
     Returns dict: center (x, y, z), orientation, tilt_deg, axis_yaw, surface_z.
@@ -125,12 +126,12 @@ def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=6
         top = float(np.percentile(pts_base[:, 2], 95)) - float(surface_z)
         if not (0.0 < top < 2.0 * length):
             top = None                    # the strip hit something else (the floor past the table edge): ignore it
-    if top is not None and top >= 0.5 * (2.0 * radius + length) + 0.005:   # >= 6.5 cm: standing up
+    if top is not None and top >= upright_top_min:          # top 5.7 cm+ over the table: standing up (~8 cm)
         return {"center": c, "orientation": "upright", "tilt_deg": min(tilt, upright_max_deg - 1.0),
-                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z)}
-    if top is not None and top <= 2.0 * radius + 0.012:                    # <= 5.2 cm: knocked over
+                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z), "top": top, "cue": "top"}
+    if top is not None and top <= lying_top_max:            # top 5 cm or less: knocked over (~4 cm)
         return {"center": c, "orientation": "lying", "tilt_deg": max(tilt, lying_min_deg + 1.0),
-                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z)}
+                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z), "top": top, "cue": "top"}
     # Upright stands ~length tall (8 cm); knocked over only ~its diameter (4 cm), whichever way it points. Dec 9: a
     # 4.8 cm cut-off called knocked-over bottles upright (noise); now 6.5 cm, and anything under 5.5 cm is lying.
     if height >= 0.8 * length and width <= 0.6 * length and not leaning:   # tall and narrow: standing up
@@ -153,7 +154,7 @@ def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=6
     else:
         surface_z = float(np.percentile(pts_base[:, 2], 5))
     return {"center": c, "orientation": orientation, "tilt_deg": tilt,
-            "axis_yaw": axis_yaw, "surface_z": surface_z}
+            "axis_yaw": axis_yaw, "surface_z": surface_z, "top": top, "cue": "shape", "height": height, "width": width}
 
 
 # ---------- grasp planning ----------

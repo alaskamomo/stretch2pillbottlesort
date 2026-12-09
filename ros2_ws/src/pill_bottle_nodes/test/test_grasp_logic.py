@@ -66,3 +66,35 @@ def test_reach_is_clamped():
     plan = SimpleNamespace(**dict(vars(PLAN), arm_grasp=0.6))
     _, _, moves = run([-6.6], plan)
     assert moves[0]["wrist_extension"] == S["arm_max"]
+
+
+def run_confirm(seq, seen):
+    c = FakeClaw(seq)
+    log, moves, asked = {}, [], []
+
+    def confirm():
+        asked.append(1)
+        return seen
+    out = grasp.close_and_check(c, PLAN, S, lambda label, **j: moves.append(j), lambda t: None, log, confirm=confirm)
+    return out, log, asked
+
+
+def test_low_effort_but_camera_sees_it_is_held():
+    # Dec 9: it was really holding the bottle and said it missed
+    out, log, asked = run_confirm([-0.1], True)
+    assert out == "held" and asked and log["camera_confirmed"] is True
+
+
+def test_low_effort_and_camera_sees_nothing_is_missed():
+    out, _, asked = run_confirm([-0.1], False)
+    assert out == "missed" and asked
+
+
+def test_effort_rising_late_is_held_without_asking_the_camera():
+    out, log, asked = run_confirm([-0.1, -0.4, -6.6, -6.5], False)
+    assert out == "held" and not asked and log["effort_peak"] == 6.6
+
+
+def test_effort_falls_after_lift_but_camera_sees_it_is_held():
+    out, _, asked = run_confirm([-6.6, -0.1], True)
+    assert out == "held" and asked

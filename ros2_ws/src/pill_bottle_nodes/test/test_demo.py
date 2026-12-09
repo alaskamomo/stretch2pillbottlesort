@@ -403,6 +403,14 @@ def test_lost_bottle_is_found_on_the_floor():
         def look(self, pan, tilt=0.0):
             # a bottle on the floor only shows up with the camera tilted down
             return [o for o in super().look(pan, tilt) if o[0] != "bottle" or o[1][2] > 0.1 or tilt < -0.5]
+
+        def look_near(self, xyz, r):      # like look_server.near_target: aim at it (tilting down), then a bit either side
+            for dp in (0.0, 0.3, -0.3):
+                seen = [o for o in self.look(math.atan2(xyz[1], xyz[0]) + dp, -0.8 if xyz[2] < 0.3 else 0.0)
+                        if math.hypot(o[1][0] - xyz[0], o[1][1] - xyz[1]) <= r]
+                if seen:
+                    return seen
+            return []
     io = IO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85), moved={"b0": (0.3, -0.5, 0.02)})   # knocked onto the floor
     lines = []
     d = Demo(io, 1, 1, say=lines.append)
@@ -457,3 +465,70 @@ def test_bottle_beside_the_bin_but_clear_path_doesnt_move():
     d = Demo(io, 1, 1, say=lambda t: None)
     d.survey()
     assert d.avoid_bin(d.mem.get(d.order[0])) and not getattr(io, "went", [])
+
+
+def test_bottle_in_the_bin_counts_even_when_the_camera_misses_the_bin_box():
+    # Dec 9 T1b: one bottle sat in the bin, the camera's bin box was cut off up close -> "0 in the bin"
+    class IO(FakeIO):
+        def look(self, pan, tilt=0.0):
+            return [(k, x, dict(e, in_bin=False) if k == "bottle" else e) for k, x, e in super().look(pan)]
+    io = IO([(-0.30, -0.79, 0.76), (-0.54, -0.73, 0.77), (0.13, -0.80, 0.80)], bin_xyz=(0.11, -0.78, 0.87))
+    lines = []
+    d = Demo(io, 3, 1, say=lines.append)
+    c = d.survey()
+    assert c["bottles_already_in_bin"] == 1 and c["bottles_out"] == 2
+    assert any("Pill bottle #1 spotted in bin at" in ln for ln in lines)
+
+
+def test_lost_bottle_is_searched_for_only_where_it_was():
+    # Dec 9: a bottle on the floor was "lost" and the robot looked all over the room
+    class IO(BinIO):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.near_calls, self.looks = [], 0
+
+        def look(self, pan, tilt=0.0):
+            self.looks += 1
+            return super().look(pan, tilt)
+
+        def look_near(self, xyz, r):
+            self.near_calls.append((tuple(round(v, 2) for v in xyz), r))
+            return [("bottle", (xyz[0] + 0.25, xyz[1], 0.04), {"orientation": "lying", "in_bin": False})]
+
+    io = IO([(0.6, -0.3, 0.04)], bin_xyz=(0.1, -0.9, 0.87))
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d._take("bottle", (0.6, -0.3, 0.04), {"orientation": "lying"})
+    it = d.bottles()[0]
+    looks_before = io.looks
+    assert d.relocate(it)
+    assert io.looks == looks_before                       # no room-wide sweep
+    assert io.near_calls[0][0] == (0.6, -0.3, 0.04)       # straight at its last spot
+    assert abs(it["xyz"][0] - 0.85) < 0.01
+
+
+def test_lost_floor_bottle_too_close_backs_up_first():
+    class IO(BinIO):
+        def look_near(self, xyz, r):
+            return []
+    io = IO([(0.3, -0.1, 0.04)], bin_xyz=(0.1, -0.9, 0.87))
+    d = Demo(io, 1, 1, say=lambda t: None)
+    d._take("bottle", (0.3, -0.1, 0.04), {"orientation": "lying"})
+    assert not d.relocate(d.bottles()[0])
+    assert getattr(io, "backed", [])
+
+
+def test_bottle_knocked_off_the_table_is_looked_for_on_the_floor_under_it():
+    class IO(BinIO):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.near_calls = []
+
+        def look_near(self, xyz, r):
+            self.near_calls.append(round(xyz[2], 2))
+            return [] if xyz[2] > 0.3 else [("bottle", (xyz[0] + 0.1, xyz[1], 0.03), {"orientation": "lying"})]
+    io = IO([(0.7, -0.4, 0.76)], bin_xyz=(0.1, -0.9, 0.87))
+    d = Demo(io, 1, 1, say=lambda t: None)
+    d._take("bottle", (0.7, -0.4, 0.76), {"orientation": "upright"})
+    assert d.relocate(d.bottles()[0])
+    assert io.near_calls == [0.76, 0.03]

@@ -434,12 +434,19 @@ def plan_drop(bin_xyz, rim_z, ext, lift, g0, p, drop_clearance=0.08):
     return plan
 
 
-def bin_from_points(pts_base, view_from=(0.0, 0.0), depth_offset=0.08):
-    """Bin center and rim height from its depth points (base_link, numpy Nx3). The camera mostly sees the near
-    wall, so the center is pushed depth_offset farther along the view direction."""
+def bin_from_points(pts_base, view_from=(0.0, 0.0), depth_offset=0.10):
+    """Bin center and rim height from its depth points (base_link, numpy Nx3): its NEAR wall (the closest points
+    along the view) + depth_offset. From far off the camera sees only the near wall; up close it also sees the
+    bottom and the far wall through the clear plastic, so the old "median + offset" put the center past the bin
+    and the drop went too far (Dec 9). The near wall is the same from anywhere."""
     import numpy as np
     rim = float(np.percentile(pts_base[:, 2], 95))
     cx, cy = float(np.median(pts_base[:, 0])), float(np.median(pts_base[:, 1]))
     dx, dy = cx - view_from[0], cy - view_from[1]
     L = math.hypot(dx, dy) or 1.0
-    return (cx + dx / L * depth_offset, cy + dy / L * depth_offset, rim), rim
+    ux, uy = dx / L, dy / L
+    along = (pts_base[:, 0] - view_from[0]) * ux + (pts_base[:, 1] - view_from[1]) * uy
+    side = -(pts_base[:, 0] - view_from[0]) * uy + (pts_base[:, 1] - view_from[1]) * ux
+    near = float(np.percentile(along, 5)) + depth_offset
+    s = float(np.median(side))
+    return (view_from[0] + near * ux - s * uy, view_from[1] + near * uy + s * ux, rim), rim

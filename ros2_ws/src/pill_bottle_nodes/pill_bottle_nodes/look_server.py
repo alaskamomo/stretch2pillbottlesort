@@ -77,7 +77,8 @@ def label_picture(img, det, found, rotate="cw"):
             lines.append(f"BIN  ({o[0]:+.2f}, {o[1]:+.2f}, {o[2]:+.2f}) m")
         else:
             where = "IN THE BIN" if e.get("in_bin") else ("upright" if e.get("orientation") == "upright" else "knocked over")
-            lines.append(f"BOTTLE  ({o[0]:+.2f}, {o[1]:+.2f}, {o[2]:+.2f}) m  {where}")
+            lines.append(f"BOTTLE  ({o[0]:+.2f}, {o[1]:+.2f}, {o[2]:+.2f}) m  {where}"
+                         + (f"  ({e['why']})" if e.get("why") and not e.get("in_bin") else ""))
     bar = np.zeros((30 * len(lines) + 20, img.shape[1], 3), np.uint8)
     for i, t in enumerate(lines):
         cv2.putText(bar, t, (10, 30 + 30 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
@@ -143,7 +144,12 @@ class LookServer(SkillServer):
         res = Look.Result()
         res.objects = [seen_msg(k, b, o, e) for k, b, o, e in found]
         res.message = f"{len(found)} found"
-        self.say(f"look: {', '.join(f'{k} ({o[0]:+.2f}, {o[1]:+.2f})' for k, _b, o, _e in found) or 'nothing'}")
+        def desc(k, o, e):
+            if k != "bottle":
+                return f"{k} ({o[0]:+.2f}, {o[1]:+.2f})"
+            w = "in the bin" if e.get("in_bin") else ("upright" if e.get("orientation") == "upright" else "knocked over")
+            return f"bottle ({o[0]:+.2f}, {o[1]:+.2f}) {w}" + (f" [{e['why']}]" if e.get("why") else "")
+        self.say(f"look: {', '.join(desc(k, o, e) for k, _b, o, e in found) or 'nothing'}")
         return res
 
     def count_bin(self, g):

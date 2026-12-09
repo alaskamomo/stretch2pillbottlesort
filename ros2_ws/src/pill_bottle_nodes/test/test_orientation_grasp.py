@@ -271,3 +271,20 @@ def test_long_base_moves_are_split_not_refused():
     assert moves == [{"joint_lift": 1.1, "wrist_extension": 0.3}] and notes
     moves, notes = safe_moves({"rotate_mobile_base": 3.2})
     assert -3.15 <= moves[0]["rotate_mobile_base"] <= 3.15
+
+
+@pytest.mark.parametrize("length", [0.065, 0.07, 0.08, 0.09])
+def test_top_height_works_for_shorter_and_taller_bottles(length):
+    """Bottles 6.5-9 cm tall: upright top clears 5.7 cm, knocked over (about 4 cm across) stays under 5 cm."""
+    for seed in range(10):
+        rng = np.random.default_rng(seed)
+        t = 0.70
+        up = np.column_stack([0.7 + rng.normal(0, .01, 200), rng.normal(0, .01, 200),
+                              np.concatenate([rng.uniform(t + 0.03, t + length - 0.02, 100),
+                                              rng.uniform(t + length - 0.01, t + length, 100)])])
+        ly = np.column_stack([0.7 + rng.uniform(-length / 2, length / 2, 200), rng.normal(0, .01, 200),
+                              rng.uniform(t + 0.005, t + 0.038, 200)])
+        s = t + rng.normal(0, 0.004)
+        assert classify_bottle(up, surface_z=s)["orientation"] == "upright"
+        assert classify_bottle(ly, surface_z=s)["orientation"] == "lying"
+        assert classify_bottle(up, surface_z=s)["cue"] == "top"

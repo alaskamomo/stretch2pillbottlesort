@@ -39,7 +39,8 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         grasp.approach(c, plan, p, move, say, log)
         if p.get("use_gripper_refine", False) and str(p.get("base_moves", "all")) == "all":
             grasp.refine(c, p, move, say, log)    # claw camera only when asked for (it nudges the base)
-        outcome = grasp.close_and_check(c, plan, p, move, say, log, tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}")
+        outcome = grasp.close_and_check(c, plan, p, move, say, log, tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}",
+                                        confirm=getattr(io, "bottle_in_claw", None))
         log["outcome"] = outcome
         tm.save_log(log)
         out.update(outcome=outcome, attempts_used=attempt + 1)
@@ -74,7 +75,9 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
     if stop_after == "grasp":
         put_back()
         return dict(out, status="picked")
-    if io.s.get("verify_pick", True):
+    if log.get("camera_confirmed"):
+        out["verified"] = True                     # the head camera already saw it in the claw
+    elif io.s.get("verify_pick", True):
         out["verified"] = bool(tm.verify())
         if not out["verified"]:
             say("   (couldn't confirm it's a pill bottle at the head camera; carrying on)")

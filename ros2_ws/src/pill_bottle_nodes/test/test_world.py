@@ -482,3 +482,12 @@ def test_bin_check_gives_up_when_a_bottle_is_nowhere_to_be_found():
     assert len(room.binned) == 3 and mem.bin_camera_count == 3
     assert any("no more bottles found" in t for _, t in mission.log)
     assert mission.io.moves[-1] == ("translate", -mission.s["bin_backup_m"]) and room.collisions == 0
+
+
+def test_bin_center_up_close_is_not_past_the_bin():
+    """Dec 9: up close the camera sees the near wall, the bottom and the far wall (clear bin) -> the drop went past
+    the bin. The center comes from the near wall."""
+    rng = np.random.default_rng(1)
+    pts = np.column_stack([rng.uniform(1.0, 1.22, 600), rng.uniform(-0.12, 0.12, 600), rng.uniform(0.7, 0.85, 600)])
+    (cx, cy, rim), _ = bin_from_points(pts, depth_offset=0.1)
+    assert cx == pytest.approx(1.11, abs=0.02) and abs(cy) < 0.02

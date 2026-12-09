@@ -5,6 +5,8 @@
 #                                                lines and a clock along the bottom
 #         ~/pill_tests/videos/<run>_<time>.srt   the status lines as subtitles (most video players show them)
 #         ~/pill_tests/videos/<run>_<time>.txt   the status lines with times
+# LIVE VIEW: open the link it prints (also saved in ~/pill_tests/live_url.txt) in any browser on the same Wi-Fi:
+# the head view with YOLO boxes, the claw view and the latest lines of the run, all the time (not only recording).
 # A recording starts at "RUN_START <name>" and stops at "RUN_END <outcome>" (demo_node sends these), so each run
 # is its own file. -p always:=true records from the moment it starts until Ctrl+C, run or not.
 # The head camera is throttled to about 2 frames a second, so the video looks choppy: film the robot with a phone
@@ -82,7 +84,19 @@ class DemoRecorder(Node):
         self.declare_parameter("rotate", "cw")                # head image rotation (same as bottle_detector)
         self.declare_parameter("width", 1280)
         self.declare_parameter("height", 720)
+        self.declare_parameter("web_port", 8080)
         self.p = {k: self.get_parameter(k).value for k in ("out_dir", "fps", "always", "rotate", "width", "height")}
+        self.web = None
+        try:
+            from .web_stream import WebStream
+            self.web = WebStream(int(self.get_parameter("web_port").value), title="Pill bottle robot: live view")
+            os.makedirs(os.path.expanduser("~/pill_tests"), exist_ok=True)
+            with open(os.path.expanduser("~/pill_tests/live_url.txt"), "w") as f:
+                f.write(self.web.url + "\n")
+            self.get_logger().info(f"LIVE VIEW: {self.web.url}")
+        except Exception as e:
+            self.get_logger().warn(f"no live view: {e}")
+        self.run, self.t0 = "live", time.time()
         self.lock = threading.Lock()
         self.head = self.claw = self.det = None
         self.lines = []
@@ -137,7 +151,7 @@ class DemoRecorder(Node):
     # ---- recording ----
     def note(self, text):
         with self.lock:
-            self.lines.append(text)
+            self.lines = (self.lines + [text])[-50:]
             if self.writer is not None:
                 t = time.time() - self.t0
                 self.events.append((t, text))
@@ -171,13 +185,16 @@ class DemoRecorder(Node):
 
     def tick(self):
         with self.lock:
-            if self.writer is None:
+            if self.writer is None and self.web is None:
                 return
             head = None if self.head is None else rotate_image(draw_boxes(self.head.copy(), self.det),
                                                                self.p["rotate"])
-            frame = compose(head, self.claw, list(self.lines), self.run, time.time() - self.t0,
-                            int(self.p["height"]), int(self.p["width"]))
-            self.writer.write(frame)
+            frame = compose(head, self.claw, list(self.lines), self.run if self.writer is not None else "live",
+                            time.time() - self.t0, int(self.p["height"]), int(self.p["width"]))
+            if self.writer is not None:
+                self.writer.write(frame)
+        if self.web is not None:
+            self.web.update(frame)
 
 
 def main():

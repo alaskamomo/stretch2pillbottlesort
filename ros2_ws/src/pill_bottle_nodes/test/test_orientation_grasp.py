@@ -80,7 +80,7 @@ def test_lying_bottle_ends_up_along_the_arm(yaw_deg):
 def test_upright_grip_is_low_on_the_bottle():
     _, seq, ok, _, _, info = pipeline("upright", 0.05, -0.75, 0.75)
     gz = G0[2] + (seq["final"]["lift"] - LIFT)
-    assert ok and gz - info["surface_z"] < P["bottle_length"] / 2
+    assert ok and gz - info["surface_z"] <= P["bottle_length"] / 2 + 1e-9   # middle of the bottle, not above
 
 
 @pytest.mark.parametrize("orientation", ["upright", "lying"])
@@ -170,3 +170,15 @@ def test_drop_claw_reaches_further_and_lifts_higher_for_the_tilted_wrist():
     assert grab == "drop_claw" and extra == pytest.approx(L * (1 - math.cos(pitch)))
     assert lift_grasp == pytest.approx(LIFT + (gz - G0[2]) + L * math.sin(-pitch))
     assert gz == pytest.approx(P["drop_min_z"])
+
+
+def test_noisy_upright_bottle_is_still_upright():
+    # Dec 9: an upright bottle was called knocked over. Depth noise along the line of sight swamps the shape of
+    # a short bottle; its height (tall and narrow) still says upright.
+    from pill_bottle_nodes.geometry import classify_bottle
+    rng = np.random.default_rng(3)
+    c, ax, _ = bottle("upright", 0.05, -0.75, 0.75)
+    pts = bottle_points(c, ax)
+    ray = np.array([0.05, -0.75, 0.0]) / np.hypot(0.05, 0.75)
+    pts = pts + np.outer(rng.normal(0, 0.03, len(pts)), ray)        # 3 cm depth noise along the view
+    assert classify_bottle(pts)["orientation"] == "upright"

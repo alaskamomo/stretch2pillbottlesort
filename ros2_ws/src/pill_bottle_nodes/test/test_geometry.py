@@ -78,7 +78,7 @@ def test_plan_reach_on_arm_side():
     assert abs(r["arm_grasp"] - (0.4 + P["grasp_depth"])) < 1e-9
     assert abs(r["arm_pregrasp"] - 0.3) < 1e-9       # pregrasp: end caps still 10 cm short
     assert r["grasp_depth"] == P["grasp_depth"]
-    assert abs(r["lift"] - (0.8 + 0.75 + 0.45 * 0.08 - 0.75)) < 1e-9
+    assert abs(r["lift"] - (0.8 + 0.75 + P["grasp_frac_upright"] * P["bottle_length"] - 0.75)) < 1e-9
     assert r["base_translate"] == 0.0
 
 

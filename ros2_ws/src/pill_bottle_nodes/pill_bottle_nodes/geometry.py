@@ -81,17 +81,30 @@ def quat_to_matrix(tx, ty, tz, qx, qy, qz, qw):
 
 # ---------- orientation from the point cloud ----------
 
-def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0):
+def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0, length=0.08):
     """Classify a bottle from its visible points in base_link (z up).
 
     Returns dict: center (x, y, z), orientation, tilt_deg, axis_yaw, surface_z.
+    First the plain HEIGHT of the points: an upright bottle stands about its length tall, a lying one only about its
+    diameter. Only when that's in between does the shape (principal axis) decide. On a short bottle the depth noise
+    can swamp the shape, which is how an upright bottle got called knocked over (Dec 9).
     """
     c = pts_base.mean(axis=0)
     cov = np.cov((pts_base - c).T)
     evals, evecs = np.linalg.eigh(cov)          # ascending
     axis = evecs[:, 2]
     tilt = math.degrees(math.acos(min(1.0, abs(axis[2]))))
-    if tilt < upright_max_deg:
+    height = float(np.percentile(pts_base[:, 2], 95) - np.percentile(pts_base[:, 2], 5))
+    ray = np.array([c[0], c[1]]) / max(1e-6, math.hypot(c[0], c[1]))      # roughly the camera's line of sight
+    across = (pts_base[:, :2] - c[:2]) @ np.array([-ray[1], ray[0]])       # sideways in the picture (little depth noise)
+    width = float(np.percentile(across, 95) - np.percentile(across, 5))
+    leaning = upright_max_deg <= tilt <= lying_min_deg                    # the shape clearly says "leaning": keep it
+    if height >= 0.6 * length and width <= 0.6 * length and not leaning:   # tall and narrow: standing up
+        orientation = "upright"
+        tilt = min(tilt, upright_max_deg - 1.0)
+    elif height <= 2.0 * radius * 0.9 and tilt > upright_max_deg:
+        orientation = "lying"
+    elif tilt < upright_max_deg:
         orientation = "upright"
     elif tilt > lying_min_deg:
         orientation = "lying"
@@ -116,11 +129,14 @@ PLANNER_SETTINGS = {
     # your bottle (measure it)
     "bottle_length": 0.08, "bottle_radius": 0.02,
     # grasp geometry (same meaning as in full_run.py)
-    "safe_clearance": 0.12, "pregrasp_gap": 0.10, "min_table_clearance": 0.035,
-    "lying_min_clear": 0.02, "grasp_frac_upright": 0.45, "lying_align_deg": 35.0,
+    "safe_clearance": 0.12, "pregrasp_gap": 0.10, "min_table_clearance": 0.04,
+    # min_table_clearance: claw center at least this far above the table (Dec 9: 0.035 scraped it; the bottle is
+    # only 8 cm tall, so more than 0.04 would grab above its middle)
+    "lying_min_clear": 0.02, "grasp_frac_upright": 0.50, "lying_align_deg": 35.0,
     # How far past the end caps (link_grasp_center) to push, so the bottle sits in the MIDDLE of the fingers
     # instead of being pinched by the caps. Measure on your claw: end caps -> middle of the finger pads.
-    "grasp_depth": 0.05,
+    # Dec 9: 0.05 stopped short of the bottle; 0.07. Change live: ros2 param set /grasp_planner grasp_depth 0.09
+    "grasp_depth": 0.07,
     # base moves
     "front_band": 0.15, "drive_tol": 0.02, "max_drive": 0.5,
     # lying bottles that need lining up: drive to the spot beside them instead of turning in place (T19)

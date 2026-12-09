@@ -13,7 +13,8 @@ GRASP_SETTINGS = {
     "effort_drop_frac": 0.5,      # |effort| falling below this fraction of the closing effort while lifted = slipping
     "lift_test": 0.05,            # lift this much after closing to test the grip
     "hold_test_s": 3.0,           # watch the finger this long while lifted
-    "use_gripper_refine": True,
+    "use_gripper_refine": False,  # claw-camera nudge before the final reach: off, the head camera plan is used.
+                                  # Turn on only if grabs land off to the side: ros2 param set /grasp_server use_gripper_refine true
     "gripcam_sign": 1.0,          # flip to -1.0 if refining moves the base the wrong way
     "max_refine": 0.03,           # largest base correction from the claw camera (m)
     "arm_max": 0.50,

@@ -9,3 +9,4 @@ float32 surface_z
 float32 axis_yaw
 uint32 num_points
 float32 rim_z                    # bin: rim height (m)
+bool in_bin                      # bottles: seen inside the bin (box inside the bin's box, behind its front wall)

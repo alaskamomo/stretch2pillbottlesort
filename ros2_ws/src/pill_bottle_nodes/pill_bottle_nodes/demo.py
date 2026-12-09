@@ -21,11 +21,14 @@ import time
 from .world import WORLD_SETTINGS, WorldMemory
 
 DEMO_SETTINGS = {
-    # head pans for the sweep (deg). Stretch's head turns -231..+99; 30 deg steps cover almost all the way round.
-    "look_pans_deg": [0.0, -30.0, -60.0, -90.0, -120.0, -150.0, -180.0, -210.0, 30.0, 60.0, 90.0],
+    # head pans for the sweep (deg): straight ahead round to the arm side (right) and a bit past it. Nothing behind.
+    # Widen it (e.g. add 30, 60, -180) if the bottles can be anywhere.
+    "look_pans_deg": [0.0, -30.0, -60.0, -90.0, -120.0, -150.0],
+    "close_look_deg": 15.0,        # after a new bottle: look this far either side of that pan, and right at it
+    "close_look_radius_m": 0.6,    # ...and take everything within this of it
     "pick_tries": 3,               # grabs per bottle (grasp_server retries inside one PickBottle goal)
     "replans": 1,                  # bottle not where it was -> look around and try again this many times
-    "in_bin_margin_m": 0.10,       # a bottle seen within bin_radius_m + this of the bin's center is IN the bin
+    "in_bin_margin_m": 0.0,        # no camera answer: a bottle within bin_radius_m + this of the bin's center is IN it
     "floor_z": 0.10,               # a bottle whose surface is below this (m) is on the floor
     "check_each_drop": True,       # look into the bin after every drop
     "full_sweep": False,           # keep looking after all the bottles are found (T2 does, to catch extra / false ones)
@@ -63,13 +66,19 @@ class Demo:
         self.say(text)
 
     # ---------- 2. looking ----------
-    def in_bin(self, xyz):
+    def in_bin(self, xyz, extra=None):
+        if extra is not None and "in_bin" in extra:      # the camera's answer: box inside the bin, behind its wall
+            return bool(extra["in_bin"])
         b = self.mem.bin()
         return b is not None and math.hypot(xyz[0] - b["xyz"][0], xyz[1] - b["xyz"][1]) <= \
             self.s["bin_radius_m"] + self.s["in_bin_margin_m"]
 
     def bottles(self, statuses=None):
         return self.mem.of_type("bottle", statuses)
+
+    def found(self):
+        """Bottles accounted for: out on the floor/table + already in the bin (extras not counted)."""
+        return len([b for b in self.bottles() if b.get("status") != "extra"])
 
     def _take(self, kind, xyz, extra, quiet=False):
         """Note one thing seen. Returns the memory entry if it's a NEW bottle (or the bin seen for the first time)."""
@@ -78,16 +87,33 @@ class Demo:
             it = self.mem.observe("bin", xyz, **(extra or {}))
             # bottles noted before the bin was seen may really be inside it
             for b in self.bottles(("seen",)):
-                if self.in_bin(b["xyz"]):
+                if "in_bin" not in b and self.in_bin(b["xyz"]):
                     self.mem.set_status(b["id"], "already_in_bin")
             return it if new else None
-        if self.in_bin(xyz):
-            return None
         before = {b["id"] for b in self.bottles()}
+        if self.in_bin(xyz, extra):
+            # a bottle already in the bin: counted (it's one of the bottles out), never picked up. Once the robot has
+            # dropped some in itself, bottles seen in the bin are its own, so they aren't counted again.
+            if self.dropped:
+                return None
+            it = self.mem.observe("bottle", xyz, **(extra or {}))
+            if it["id"] not in before:
+                self.mem.set_status(it["id"], "already_in_bin")
+                if not quiet:
+                    self.note(f"Bottle already in the bin at {xyz_text(it['xyz'])}")
+            elif it.get("status") == "seen":
+                self.mem.set_status(it["id"], "already_in_bin")
+            return None
         it = self.mem.observe("bottle", xyz, **(extra or {}))
+        o = (extra or {}).get("orientation")
+        if o:                                   # every sighting votes; the bottle keeps the majority answer
+            votes = it.setdefault("orient_votes", {})
+            key = "upright" if o == "upright" else "lying"
+            votes[key] = votes.get(key, 0) + 1
+            it["orientation"] = max(votes, key=lambda k: (votes[k], k == "upright"))
         if it["id"] in before:
             return None
-        if len(self.bottles(("seen",))) > self.want_bottles:
+        if self.found() > self.want_bottles:
             self.mem.set_status(it["id"], "extra")
             self.extra_bottles += 1
             if not quiet:
@@ -96,49 +122,65 @@ class Demo:
             return None
         return it
 
+    def _look_and_take(self, found_iter, quiet=False):
+        """Note everything from one look. Returns the NEW bottles (outside the bin)."""
+        new = []
+        for kind, xyz, extra in sorted(found_iter, key=lambda o: o[0] != "bin"):
+            it = self._take(kind, xyz, extra, quiet=quiet)
+            if it is not None and kind == "bottle":
+                new.append(it)
+                n = self.found()
+                self.note(f"Bottle {n} of {self.want_bottles}: {it['id']} at {xyz_text(it['xyz'])}, "
+                          f"{orientation_word(it.get('orientation'))}" + (", on the floor" if self.on_floor(it) else ""))
+        return new
+
+    def _close_look(self, pan, new):
+        """A bottle was just found at this pan: look either side of it and right at it (head tilted down to it),
+        since bottles are usually set out near each other."""
+        d = math.radians(self.s["close_look_deg"])
+        for p in (pan - d, pan + d):
+            if self.found() >= self.want_bottles and not self.s["full_sweep"]:
+                return
+            self._look_and_take(self.io.look(p))
+        if hasattr(self.io, "look_near"):
+            for it in list(new):
+                if self.found() >= self.want_bottles and not self.s["full_sweep"]:
+                    return
+                self._look_and_take(self.io.look_near(it["xyz"], self.s["close_look_radius_m"]))
+
     def survey(self, pans=None):
-        """Sequential head sweep: bottles first (each one noted as it's found), then the bin."""
+        """Sweep the head across the front and arm side. Each new bottle is noted as it's found, and the area
+        around it gets a closer look. Then the bin (usually already seen on the way)."""
         pans = [math.radians(p) for p in (pans or self.s["look_pans_deg"])]
         self.note(f"Looking for {self.want_bottles} pill bottle(s)...")
         bin_seen_at = None
         for i, pan in enumerate(pans):
-            for kind, xyz, extra in sorted(self.io.look(pan), key=lambda o: o[0] != "bin"):
-                it = self._take(kind, xyz, extra)
-                if it is None:
-                    continue
-                if kind == "bin":
-                    bin_seen_at = i
-                    continue
-                n = len(self.bottles(("seen",)))
-                self.note(f"Bottle {n} of {self.want_bottles}: {it['id']} at {xyz_text(it['xyz'])}, "
-                          f"{orientation_word(it.get('orientation'))}"
-                          + (", on the floor" if self.on_floor(it) else ""))
-            if len(self.bottles(("seen",))) >= self.want_bottles and not self.s["full_sweep"]:
+            had_bin = self.mem.bin() is not None
+            new = self._look_and_take(self.io.look(pan))
+            if not had_bin and self.mem.bin() is not None:
+                bin_seen_at = i
+            if new:
+                self._close_look(pan, new)
+            if self.found() >= self.want_bottles and not self.s["full_sweep"]:
                 self.note(f"Found all {self.want_bottles} bottle(s).")
                 break
         else:
-            n = len(self.bottles(("seen",)))
+            n = self.found()
             if n >= self.want_bottles:
-                self.note(f"Found {n} of {self.want_bottles} bottle(s) after looking all the way around.")
+                self.note(f"Found {n} of {self.want_bottles} bottle(s) after the full sweep.")
             else:
-                self.note(f"Only found {n} of {self.want_bottles} bottle(s) after looking all the way around.")
-        # the bin (it never moves, so once is enough)
+                self.note(f"Only found {n} of {self.want_bottles} bottle(s) after the full sweep.")
         if self.mem.bin() is None:
             self.note("Looking for the bin...")
             for pan in pans:
-                for kind, xyz, extra in self.io.look(pan):
-                    if kind == "bin":
-                        self._take(kind, xyz, extra)
-                    elif kind == "bottle":
-                        it = self._take(kind, xyz, extra, quiet=True)
-                        if it is not None:
-                            self.note(f"  (also found {it['id']} at {xyz_text(it['xyz'])})")
+                self._look_and_take(self.io.look(pan), quiet=True)
                 if self.mem.bin() is not None:
                     break
         b = self.mem.bin()
         if b is not None:
-            self.note(f"Bin at {xyz_text(b['xyz'])}" + ("" if bin_seen_at is None else " (seen while looking for "
-                                                         "the bottles)"))
+            inside = self.bottles(("already_in_bin",))
+            self.note(f"Bin at {xyz_text(b['xyz'])}" + (" (seen while looking for the bottles)" if bin_seen_at is not None
+                                                        else "") + f"; {len(inside)} bottle(s) already in it")
             if self.want_bins == 0:
                 self.note("  but you said there's no bin out: a FALSE bin")
         else:
@@ -160,11 +202,12 @@ class Demo:
         return [x["id"] for x in sorted(todo, key=d, reverse=True)]
 
     def counts(self):
-        seen = len(self.bottles(("seen",)))
-        return {"bottles_expected": self.want_bottles, "bottles_seen": seen, "extra_bottles": self.extra_bottles,
-                "bottles_already_in_bin": len(self.bottles(("already_in_bin",))),
+        inside = len(self.bottles(("already_in_bin",)))
+        out = self.found() - inside            # still out, or picked up / binned by the robot
+        return {"bottles_expected": self.want_bottles, "bottles_seen": out + inside, "bottles_out": out,
+                "bottles_already_in_bin": inside, "extra_bottles": self.extra_bottles,
                 "bins_expected": self.want_bins, "bin_seen": int(self.mem.bin() is not None),
-                "bottles_ok": seen == self.want_bottles and self.extra_bottles == 0,
+                "bottles_ok": out + inside == self.want_bottles and self.extra_bottles == 0,
                 "bin_ok": int(self.mem.bin() is not None) == min(self.want_bins, 1)}
 
     def coordinates(self):
@@ -178,15 +221,80 @@ class Demo:
         return lines
 
     # ---------- 3. planning (T1a: nothing moves) ----------
-    def plan_all(self):
-        self.order = self.sort_far_first()
+    def plan_all(self, ids=None):
+        self.order = [b for b in self.sort_far_first() if ids is None or b in ids]
         self.note(f"Plan ({len(self.order)} bottle(s), farthest from the bin first):")
         for k, bid in enumerate(self.order, 1):
             it = self.mem.get(bid)
             pl = self.io.plan_for(it)
             self.plans[bid] = summarize_plan(pl, it, self.s)
-            self.note(f" {k}. {bid} at {xyz_text(it['xyz'])}: " + self.plans[bid]["text"])
+            self.note(f" Bottle {k}: {bid} at {xyz_text(it['xyz'])}")
+            for j, step in enumerate(self.plans[bid]["steps"], 1):
+                self.note(f"    {j}. {step}")
         return self.plans
+
+    # ---------- the demo / T1b: deal with bottles as they're found ----------
+    def _head_pan_for(self, world_angle):
+        """Head pan that looks along a fixed direction in the room, whatever the base has turned since the start."""
+        yaw = self.io.pose()[2]
+        pan = math.atan2(math.sin(world_angle - yaw), math.cos(world_angle - yaw))
+        return max(math.radians(-230.0), min(math.radians(95.0), pan))
+
+    def _check_bin(self):
+        """Look into the bin with the head camera before picking anything up: how many are already in it."""
+        if getattr(self, "bin_checked", False) or self.mem.bin() is None:
+            return
+        self.bin_checked = True
+        n = self.io.count_in_bin(self.mem.bin())
+        self.bin_start = n or 0
+        self.note(f"Checked the bin first: the head camera sees {'?' if n is None else n} bottle(s) already in it.")
+
+    def _find_bin(self):
+        if self.mem.bin() is not None:
+            self._check_bin()
+            return True
+        self.note("Looking for the bin...")
+        for a in self.sweep:
+            self._look_and_take(self.io.look(self._head_pan_for(a)), quiet=True)
+            if self.mem.bin() is not None:
+                break
+        b = self.mem.bin()
+        self.note(f"Bin at {xyz_text(b['xyz'])}" if b else "No bin found: the bottles can't be put away.")
+        self._check_bin()
+        return b is not None
+
+    def hunt(self):
+        """Sweep. The moment a bottle is seen: look around it for others, then pick up those (farthest from the bin
+        first), bin them, and carry on sweeping from there for the rest."""
+        start_yaw = self.io.pose()[2]
+        self.sweep = [start_yaw + math.radians(p) for p in self.s["look_pans_deg"]]
+        self.note(f"Looking for {self.want_bottles} pill bottle(s)...")
+        k = 0
+        for a in self.sweep:
+            if self.found() >= self.want_bottles:
+                break
+            pan = self._head_pan_for(a)
+            new = self._look_and_take(self.io.look(pan))
+            if not new:
+                continue
+            self.note("Checking the area around it for more bottles...")
+            self._close_look(pan, new)
+            if not self._find_bin():
+                break
+            group = [b for b in self.sort_far_first() if b not in self.done]
+            self.plan_all(group)
+            for bid in group:
+                self.done.add(bid)
+                k += 1
+                self.fetch(self.mem.get(bid), k)
+            if self.found() < self.want_bottles:
+                self.note(f"{self.found()} of {self.want_bottles} found; looking for the rest...")
+        if self.found() < self.want_bottles:
+            self.note(f"Only found {self.found()} of {self.want_bottles} bottle(s) after the full sweep.")
+        else:
+            self.note(f"Found all {self.want_bottles} bottle(s).")
+        self._find_bin()
+        return self.counts()
 
     # ---------- 4. acting (T1b / the demo) ----------
     def act(self):
@@ -237,10 +345,11 @@ class Demo:
         self.mem.set_status(it["id"], "in_bin")
         if self.s["check_each_drop"]:
             n = self.io.count_in_bin(self.mem.bin())
-            ok = n is not None and n >= self.dropped
+            should = self.dropped + max(len(self.bottles(("already_in_bin",))), getattr(self, "bin_start", 0))
+            ok = n is not None and n >= should
             it["seen_in_bin"] = ok
             self.note(f"  dropped in the bin; the head camera sees {'?' if n is None else n} in the bin "
-                      f"(should be {self.dropped}){'' if ok else ' - NOT confirmed'}")
+                      f"(should be {should}){'' if ok else ' - NOT confirmed'}")
         else:
             self.note("  dropped in the bin")
 
@@ -272,17 +381,18 @@ class Demo:
         n = self.io.count_in_bin(b) if b is not None else None
         self.mem.bin_camera_count = n
         in_bin = len(self.bottles(("in_bin",)))
+        before = len(self.bottles(("already_in_bin",)))
         self.note(f"Final check: the head camera sees {'?' if n is None else n} bottle(s) in the bin; "
-                  f"{in_bin} dropped in; {self.want_bottles} expected.")
+                  f"{in_bin} dropped in + {before} already there; {self.want_bottles} expected.")
         return n
 
     def report(self):
         s = self.counts()
         in_bin = self.bottles(("in_bin",))
         lines = ["===== DEMO REPORT =====",
-                 f"Bottles: expected {self.want_bottles}, found {len(self.bottles()) - self.extra_bottles - s['bottles_already_in_bin']}"
-                 f", in the bin {len(in_bin)}; head camera count {self.mem.bin_camera_count}"]
-        never = self.want_bottles - (len(self.bottles()) - self.extra_bottles - s["bottles_already_in_bin"])
+                 f"Bottles: expected {self.want_bottles}, found {s['bottles_seen']} ({s['bottles_already_in_bin']} "
+                 f"already in the bin), put in the bin {len(in_bin)}; head camera count {self.mem.bin_camera_count}"]
+        never = self.want_bottles - s["bottles_seen"]
         if never > 0:
             lines.append(f"  MISSED: {never} bottle(s) were never seen")
         for it in self.bottles():
@@ -295,7 +405,7 @@ class Demo:
 
     def outcome(self):
         """SUCCESS when every expected bottle ended up in the bin (and the camera count agrees, if it counted)."""
-        in_bin = len(self.bottles(("in_bin",)))
+        in_bin = len(self.bottles(("in_bin",))) + len(self.bottles(("already_in_bin",)))
         cam = self.mem.bin_camera_count
         if self.want_bins == 0:
             return "SUCCESS" if self.mem.bin() is None else "FALSE_POSITIVE"
@@ -327,8 +437,16 @@ def summarize_plan(seq, it, s=None):
     turns = sum(st["base_rotate"] for st in seq["steps"] if st["next_step"] == "rotate_base" and st["success"])
     out["turn_deg"] = round(math.degrees(turns), 1)
     final = seq["final"]
+    out["steps"] = [f"It's {where}."]
     if seq["ok"]:
         out["grab"] = final.get("grab", "normal")
+        out["steps"] += ([f"Turn the base {out['turn_deg']:+.0f} deg so the arm faces it."] if abs(out["turn_deg"]) >= 1
+                         else ["No turn needed: the arm already faces it."])
+        out["steps"] += [f"Lift to {final['lift']:.2f} m and reach the arm out {final['arm_grasp']:.2f} m.",
+                         GRAB_TEXT[out["grab"]][0].upper() + GRAB_TEXT[out["grab"]][1:] + ".",
+                         "Lift it and hold it up to the head camera to check it's in the claw.",
+                         "Turn to the bin, drop it in, and look into the bin to check it's there."]
+        out["steps"] += ["On the floor: no backing up needed."] if floor else []
         out["text"] = (f"{where}. Turn the base {out['turn_deg']:+.0f} deg, then {GRAB_TEXT[out['grab']]} "
                        f"(arm {final['arm_grasp']:.2f} m, lift {final['lift']:.2f} m)."
                        + (" No backing up needed." if floor else ""))
@@ -338,9 +456,14 @@ def summarize_plan(seq, it, s=None):
     if final.get("next_step") == "drive_base" and final.get("base_translate", 0.0) > 0:
         out["move_up_m"] = round(final["base_translate"], 2)
         out["text"] = f"{where}. OUT OF RANGE: it would have moved up about {out['move_up_m']:.2f} m to grab it.{how}"
+        out["steps"] += [f"OUT OF RANGE: it would have moved up about {out['move_up_m']:.2f} m to grab it "
+                         "(driving is off, so it's skipped)."] + ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else [])
     elif final.get("next_step") == "drive_base" and final.get("base_translate", 0.0) < 0:
         out["back_up_m"] = round(-final["base_translate"], 2)
         out["text"] = f"{where}. TOO CLOSE: it would back up about {out['back_up_m']:.2f} m first.{how}"
+        out["steps"] += [f"TOO CLOSE: it would back up about {out['back_up_m']:.2f} m first "
+                         "(driving is off, so it's skipped)."] + ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else [])
     else:
         out["text"] = f"{where}. NO PLAN: {seq['reason']}{how}"
+        out["steps"] += [f"NO PLAN: {seq['reason']}"] + ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else [])
     return out

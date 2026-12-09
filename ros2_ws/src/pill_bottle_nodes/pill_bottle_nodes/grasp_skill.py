@@ -37,7 +37,8 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
                "attempt": attempt + 1, "orientation": st.orientation,
                "settings": {k: p[k] for k in grasp.GRASP_SETTINGS if k in p}}
         grasp.approach(c, plan, p, move, say, log)
-        grasp.refine(c, p, move, say, log)
+        if p.get("use_gripper_refine", False) and str(p.get("base_moves", "all")) == "all":
+            grasp.refine(c, p, move, say, log)    # claw camera only when asked for (it nudges the base)
         outcome = grasp.close_and_check(c, plan, p, move, say, log, tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}")
         log["outcome"] = outcome
         tm.save_log(log)

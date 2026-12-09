@@ -59,6 +59,13 @@ class ActionIO:
         g.pan = float(pan)
         return [(kind, odom, extra) for kind, odom, _b, extra in self._look(g)]
 
+    def look_near(self, target_odom, radius=0.6):
+        """Aim the head right at a spot (tilting down to it) and return everything within radius of it."""
+        from pill_bottle_interfaces.action import Look
+        g = Look.Goal()
+        g.use_target, g.target, g.radius = True, point(target_odom), float(radius)
+        return [(kind, odom, extra) for kind, odom, _b, extra in self._look(g)]
+
     def reacquire(self, target_odom):
         """BottleState (base_link) of the bottle nearest a remembered odom spot, or None."""
         from pill_bottle_interfaces.action import Look

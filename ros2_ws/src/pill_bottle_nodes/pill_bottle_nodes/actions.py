@@ -44,7 +44,7 @@ def seen_to_tuple(o):
     extra = {"confidence": round(float(o.confidence), 2)}
     if o.kind == "bottle":
         extra.update(orientation=o.orientation, tilt_deg=round(o.tilt_deg), surface_z=round(o.surface_z, 3),
-                     axis_yaw=round(o.axis_yaw, 3), num_points=int(o.num_points))
+                     axis_yaw=round(o.axis_yaw, 3), num_points=int(o.num_points), in_bin=bool(o.in_bin))
     else:
         extra.update(rim_z=round(o.rim_z, 3))
     return o.kind, xyz(o.position), xyz(o.position_base), extra

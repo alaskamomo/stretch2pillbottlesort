@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-from .demo import DEMO_SETTINGS, GRAB_TEXT, Demo, orientation_word, summarize_plan
+from .demo import DEMO_SETTINGS, GRAB_TEXT, Demo, orientation_word
 
 OUT = os.path.expanduser("~/pill_tests")
 EXTRA = dict(DEMO_SETTINGS, trials=5, repo_testing_dir="~/stretch2pillbottlesort/testing", read_label=False,
@@ -40,6 +40,9 @@ class Status:
         self.pub.publish(m)
 
     def start(self, name):
+        url = os.path.expanduser("~/pill_tests/live_url.txt")
+        if os.path.exists(url):
+            print(f"LIVE VIEW (open in a browser): {open(url).read().strip()}", flush=True)
         self.say(f"RUN_START {name}")
         time.sleep(0.5)
 
@@ -60,10 +63,25 @@ def _setup(name):
 
 
 def _counts_from_user(default_bottles=3):
+    """(bottles in total, bins, bottles already inside the bin)"""
+    return _three_questions(default_bottles)
+
+
+def _three_questions(default_bottles=3):
+    """How many pill bottles / is there a bin out / how many are in the bin -> (n, bins, inside). Empty input for
+    the first one = q (stop)."""
     from .testers_world import ask_line
-    n = int(ask_line("How many pill bottles are out?", str(default_bottles)))
-    bins = int(ask_line("How many bins are out? (1, or 0 to check it says there's none)", "1"))
-    return n, bins
+    a = ask_line("How many pill bottles? (q = stop)", str(default_bottles)).strip().lower()
+    if a.startswith("q"):
+        return None
+    n = int(a)
+    bins = 1 if ask_line("Is there a bin out? (y/n)", "y").strip().lower().startswith("y") else 0
+    inside = int(ask_line("How many pill bottles are in the bin?", "0")) if bins else 0
+    return n, bins, inside
+
+
+def _label(n, bins, inside):
+    return f"{n}b_{'bin' if bins else 'nobin'}_{inside}in"
 
 
 def _save(folder, demo, extra=None):
@@ -95,12 +113,15 @@ def _go(name, fn):
 # =====================================================================================================
 
 def _demo(tm, st, io, test_id, act):
-    from .testers_world import ask_line, stamp, yes
+    from .testers_world import stamp, yes
     if not tm.c.wait_joints():
         print("No /joint_states. Start the robot first (./run_robot.sh demo).")
         return
-    n, bins = _counts_from_user()
-    cond = ask_line("Condition (e.g. 3_table_upright, 2_floor_mixed, 3_one_out_of_reach)", f"{n}_bottles")
+    got = _counts_from_user()
+    if got is None:
+        return
+    n, bins, inside = got
+    cond = _label(n, bins, inside)
     if act and not tm.p["confirm"] and not yes("The arm and the base (turning only) will move on their own. Area "
                                                "clear, hand on the runstop. Start?", False):
         return
@@ -111,18 +132,24 @@ def _demo(tm, st, io, test_id, act):
     outcome = "ERROR"
     try:
         tm.stow_for_base()
-        demo.survey()
-        plans = demo.plan_all()
-        if act:
-            demo.act()
-            demo.final_check()
-        for line in demo.report():
+        if act:                          # demo / T1b: each bottle (and its neighbours) is dealt with as it's found
+            demo.hunt()
+            if demo.mem.bin() is not None:
+                demo.final_check()
+            plans = demo.plans
+        else:                            # T1a: find everything, then the plan for each (nothing moves)
+            demo.survey()
+            plans = demo.plan_all()
+        for line in (demo.report() if act else demo.coordinates()):
             st.say(line)
         c = demo.counts()
         if act:
             outcome = demo.outcome()
         elif c["bottles_seen"] < n or (bins and not c["bin_seen"]):
             outcome = "NOT_FOUND"
+        elif c["bottles_already_in_bin"] != inside:
+            outcome = "MISS"
+            st.say(f"In the bin: saw {c['bottles_already_in_bin']}, you said {inside}")
         elif c["extra_bottles"] or (bins == 0 and c["bin_seen"]):
             outcome = "FALSE_POSITIVE"
         else:                          # counts right (a bin left out on purpose and not seen counts as right)
@@ -134,6 +161,7 @@ def _demo(tm, st, io, test_id, act):
         st.end(outcome)
     c = demo.counts()
     m = {"bottles_expected": n, "bottles_seen": c["bottles_seen"], "extra_bottles": c["extra_bottles"],
+         "in_bin_expected": inside, "in_bin_seen": c["bottles_already_in_bin"],
          "bins_expected": bins, "bin_seen": c["bin_seen"], "planned_ok": sum(1 for p in demo.plans.values() if p["ok"]),
          "out_of_range": sum(1 for p in demo.plans.values() if p["move_up_m"] > 0),
          "total_time_s": round(time.time() - t0)}
@@ -169,19 +197,18 @@ def t1b_act():
 # =====================================================================================================
 
 def _t2(tm, st, io):
-    from .testers_world import ask_line, stamp
+    from .testers_world import stamp
     if not tm.c.wait_joints():
         print("No /joint_states. Start the robot first.")
         return
     tm.stow_for_base()
     for trial in range(1, int(tm.p["trials"]) + 1):
         print(f"\n--- T2 trial {trial} (q to stop) ---")
-        a = ask_line("How many pill bottles are out? (0 is fine)", "3")
-        if a.startswith("q"):
+        got = _three_questions()
+        if got is None:
             break
-        n = int(a)
-        bins = int(ask_line("How many bins? (1 unless you took it away on purpose)", "1"))
-        cond = ask_line("Condition", f"{n}b_{bins}bin")
+        n, bins, inside = got
+        cond = _label(n, bins, inside)
         st.start(f"T2_{cond}")
         demo = Demo(io, n, bins, {**tm.p, "full_sweep": True}, st.say)
         t0 = time.time()
@@ -194,14 +221,17 @@ def _t2(tm, st, io):
             outcome = "FALSE_POSITIVE"
         elif not c["bin_ok"]:
             outcome = "NOT_FOUND"
+        elif c["bottles_already_in_bin"] != inside:
+            outcome = "MISS"
         else:
             outcome = "SUCCESS"            # includes "no bin, and you said there's none" (absent on purpose)
-        st.say(f"T2: saw {c['bottles_seen']} of {n} bottle(s)" + (f" (+{c['extra_bottles']} extra)" if c["extra_bottles"] else "")
+        st.say(f"T2: saw {c['bottles_seen']} of {n} bottle(s): {c['bottles_out']} out, {c['bottles_already_in_bin']} in the "
+               f"bin (you said {inside})" + (f" (+{c['extra_bottles']} extra)" if c["extra_bottles"] else "")
                + f", bin {'seen' if c['bin_seen'] else 'not seen'} (expected {bins}) -> {outcome}")
         st.end(outcome)
         _save(os.path.join(OUT, f"T2_{stamp()}"), demo)
         _log(tm, "T2", "Count the bottles and the bin (head camera, look-around)", outcome, cond,
-             dict(c, time_s=round(time.time() - t0, 1)))
+             dict(c, in_bin_expected=inside, time_s=round(time.time() - t0, 1)))
 
 
 def t2_count():
@@ -213,13 +243,12 @@ def t2_count():
 # =====================================================================================================
 
 def _grip(tm, st, io, orient):
-    from pill_bottle_interfaces.action import PickBottle
-
-    from .actions import point
-    from .geometry import PLANNER_SETTINGS, grasp_center_at_yaw0
-    from .orientation_grasp import plan_sequence
-    from .testers_world import ask_line, yes
+    """One bottle, start to finish, head camera only: does it see it (and, for the orientation test, upright or
+    knocked over and which grab), the plan, grab (max 3 tries), check it's in the claw with the head camera,
+    find the bin, drop it in, check the bin. A "none" trial (no bottle on purpose) passes when it sees none."""
+    from .testers_world import ask_line, stamp, yes
     tid = "GRIP_ORIENT" if orient else "GRIP"
+    name = "Gripper test" + (": orientation + grab type" if orient else ": see it, grab it, bin it")
     conds = ["upright", "knocked_over", "none"] if orient else ["bottle", "none"]
     if not tm.c.wait_joints():
         print("No /joint_states. Start the robot first.")
@@ -230,68 +259,66 @@ def _grip(tm, st, io, orient):
                         conds[(trial - 1) % len(conds)])
         if cond.startswith("q"):
             break
-        input("  Place it (within the arm's reach), then press Enter...")
+        input("  Put ONE bottle out (within the arm's reach) and the bin, then press Enter...")
         st.start(f"{tid}_{cond}")
-        s = tm.find()
-        m = {"seen": s is not None}
-        if s is None:
-            st.say("I do NOT see a pill bottle.")
-            outcome = "SUCCESS" if cond == "none" else "NOT_FOUND"
+        want = 0 if cond == "none" else 1
+        demo = Demo(io, want, 1, tm.p, st.say)
+        c = demo.survey()
+        m = {"seen": c["bottles_out"], "bin_seen": c["bin_seen"]}
+        if want == 0:
+            outcome = "SUCCESS" if c["bottles_out"] == 0 else "FALSE_POSITIVE"
+            st.say("I do NOT see a pill bottle." if c["bottles_out"] == 0 else "I see a bottle, but you said none.")
             st.end(outcome)
-            _log(tm, tid, "Gripper test" + (": orientation + grab type" if orient else ": see it, grab it"),
-                 outcome, cond, m)
+            _log(tm, tid, name, outcome, cond, m)
             continue
-        st.say(f"I see a pill bottle at {s.position.x:+.2f}, {s.position.y:+.2f}, {s.position.z:+.2f} m (robot frame).")
-        if cond == "none":
-            st.say("  ...but you said there's none out: false bottle.")
-            st.end("FALSE_POSITIVE")
-            _log(tm, tid, "Gripper test", "FALSE_POSITIVE", cond, m)
+        if c["bottles_out"] == 0:
+            st.say("I do NOT see a pill bottle.")
+            st.end("NOT_FOUND")
+            _log(tm, tid, name, "NOT_FOUND", cond, m)
             continue
-        word = orientation_word(s.orientation)
-        g0 = grasp_center_at_yaw0(tm.c.position("link_wrist_yaw"), tm.c.position("link_grasp_center"))
-        p = {**PLANNER_SETTINGS, **{k: tm.p[k] for k in PLANNER_SETTINGS if k in tm.p}, "base_moves": tm.p["base_moves"]}
-        seq = plan_sequence((s.position.x, s.position.y, s.position.z), s.orientation, s.surface_z, s.axis_yaw,
-                            tm.c.joints["wrist_extension"], tm.c.joints["joint_lift"], g0, p)
-        plan = summarize_plan(seq, {"orientation": s.orientation, "surface_z": s.surface_z}, tm.p)
+        it = demo.mem.get(demo.order[0])
+        word = orientation_word(it.get("orientation"))
+        st.say(f"I see a pill bottle at {it['xyz'][0]:+.2f}, {it['xyz'][1]:+.2f}, {it['xyz'][2]:+.2f} m: {word}.")
+        demo.plan_all()
+        plan = demo.plans[it["id"]]
         m.update(orientation=word, grab=plan["grab"], plan_ok=plan["ok"])
         if orient:
-            st.say(f"It's {word} (tilt {s.axis_tilt_deg:.0f} deg). Grab: "
-                   + (GRAB_TEXT.get(plan["grab"], "?") if plan["grab"] else "none"))
             truth = "upright" if cond == "upright" else "knocked over"
+            st.say(f"Grab type: {GRAB_TEXT.get(plan['grab'], 'none')}")
             if word != truth:
                 st.say(f"  WRONG orientation: it's really {truth}. Not grabbing.")
                 st.end("MISS")
-                _log(tm, tid, "Gripper test: orientation + grab type", "MISS", cond, m, notes="orientation wrong")
+                _log(tm, tid, name, "MISS", cond, m, notes="orientation wrong")
                 continue
-        st.say("Plan: " + plan["text"])
         if not plan["ok"]:
             st.end("NO_PLAN")
-            _log(tm, tid, "Gripper test", "NO_PLAN", cond, m, notes=plan["text"])
+            _log(tm, tid, name, "NO_PLAN", cond, m, notes=plan["text"])
             continue
+        if c["bin_seen"] == 0:
+            st.say("No bin seen, so it will grab the bottle and put it back.")
         if tm.p["confirm"] and not yes("  Grab it (the base turns, the arm moves)?", True):
             st.end("SKIPPED")
             continue
-        g = PickBottle.Goal()
-        g.use_target, g.target, g.item_id = True, point(io.to_odom(s)), f"{tid.lower()}_{trial}"
-        g.stop_after, g.place_back, g.read_label = "grasp", True, False
-        g.attempts, g.hold_test_s = int(tm.p["pick_tries"]), 3.0
-        r = tm.c.action("pick", g, 900.0, feedback=lambda t: st.say("   " + t))
-        m.update(attempts=r.attempts_used, outcome=r.outcome, still_holding=r.still_holding,
-                 grip_effort=round(r.grip_effort, 2))
-        if r.status == "missing":
-            outcome = "NOT_FOUND"
-        elif r.status in ("out_of_range", "error"):
-            outcome = "NO_PLAN"
-        elif r.status != "picked":
-            outcome = "MISS"
+        demo.act() if c["bin_seen"] else None
+        if c["bin_seen"]:
+            demo.final_check()
+            b = demo.mem.get(it["id"])
+            m.update(status=b.get("status"), verified_in_claw=bool(b.get("verified_in_claw")),
+                     seen_in_bin=bool(b.get("seen_in_bin")), tries=b.get("tries", 0))
+            outcome = ("SUCCESS" if b.get("status") == "in_bin" else
+                       "NO_PLAN" if b.get("status") == "out_of_range" else
+                       "NOT_FOUND" if b.get("status") == "missing" else "MISS")
         else:
-            outcome = "SUCCESS" if r.still_holding else "DROP"
-        st.say(f"Grab: {r.status} ({r.outcome or r.why}) after {r.attempts_used} grab(s) -> {outcome}")
-        if outcome == "SUCCESS" and yes("  Did it touch anything / knock it over first?"):
+            r = io.pick(it, attempts=int(tm.p["pick_tries"])) or {}
+            outcome = "SUCCESS" if r.get("status") == "picked" else "MISS"
+            m.update(status=r.get("status"), verified_in_claw=bool(r.get("verified")), tries=r.get("attempts_used", 0))
+        for line in demo.report():
+            st.say(line)
+        if outcome == "SUCCESS" and yes("  Did it hit anything or knock the bottle over?"):
             outcome = "COLLISION"
         st.end(outcome)
-        _log(tm, tid, "Gripper test" + (": orientation + grab type" if orient else ": see it, grab it"),
-             outcome, cond, m, notes=r.why)
+        _log(tm, tid, name, outcome, cond, m)
+        demo.mem.save(os.path.join(OUT, f"{tid}_{stamp()}_world.json"))
         tm.stow_for_base()
 
 

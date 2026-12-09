@@ -126,7 +126,7 @@ class FakeIO:
 
 
 def test_survey_finds_each_bottle_then_the_bin_and_orders_far_first():
-    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05), (-0.7, 0.2, 0.05)], bin_xyz=(0.0, -1.0, 0.3))
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05), (-0.5, -0.5, 0.05)], bin_xyz=(0.0, -1.0, 0.3))
     lines = []
     d = Demo(io, 3, 1, say=lines.append)
     c = d.survey()
@@ -140,7 +140,7 @@ def test_survey_finds_each_bottle_then_the_bin_and_orders_far_first():
 
 
 def test_full_demo_bins_everything_and_succeeds():
-    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)])
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05)])
     d = Demo(io, 2, 1, say=lambda t: None)
     assert d.run() == "SUCCESS"
     assert io.in_bin == 2 and d.mem.bin_camera_count == 2
@@ -155,7 +155,7 @@ def test_missing_bottle_is_reported():
 
 
 def test_failed_grab_is_reported_and_others_continue():
-    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)], pick={"b0": {"status": "missed", "why": "3 grabs missed"}})
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05)], pick={"b0": {"status": "missed", "why": "3 grabs missed"}})
     d = Demo(io, 2, 1, say=lambda t: None)
     assert d.run() == "MISS"
     assert io.in_bin == 1
@@ -163,7 +163,7 @@ def test_failed_grab_is_reported_and_others_continue():
 
 
 def test_moved_bottle_is_found_again_and_picked():
-    io = FakeIO([(0.8, 0.0, 0.05)], moved={"b0": (0.0, 0.8, 0.05)})
+    io = FakeIO([(0.8, 0.0, 0.05)], moved={"b0": (0.5, -0.45, 0.05)})
     lines = []
     d = Demo(io, 1, 1, say=lines.append)
     assert d.run() == "SUCCESS"
@@ -189,7 +189,7 @@ def test_no_bin_means_nothing_is_picked():
 
 
 def test_extra_bottle_is_noted_and_left():
-    io = FakeIO([(0.8, 0.0, 0.05), (0.0, 0.7, 0.05)])
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05)])
     d = Demo(io, 1, 1, {"full_sweep": True}, say=lambda t: None)     # T2 sweeps all the way round
     c = d.survey()
     assert c["extra_bottles"] == 1 and not c["bottles_ok"]
@@ -237,3 +237,73 @@ def test_recorder_frame():
     f = compose(np.zeros((640, 360, 3), np.uint8), np.zeros((480, 640, 3), np.uint8), ["a", "b"], "DEMO", 3.2)
     assert f.shape == (720, 1280, 3)
     assert srt_time(61.5) == "00:01:01,500"
+
+
+def test_bottle_already_in_the_bin_counts_and_is_left_there():
+    # the table in the Dec 9 run: 2 bottles out, 1 inside the bin, "3 bottles" entered
+    io = FakeIO([(-0.30, -0.79, 0.76), (-0.54, -0.73, 0.77), (0.11, -0.75, 0.80)], bin_xyz=(0.11, -0.78, 0.87))
+    io.in_bin = 1                     # the head camera counts the one already inside
+    lines = []
+    d = Demo(io, 3, 1, say=lines.append)
+    c = d.survey()
+    assert c["bottles_seen"] == 3 and c["bottles_already_in_bin"] == 1 and c["bottles_out"] == 2
+    assert c["bottles_ok"] and c["bin_ok"]
+    assert any("already in the bin" in ln for ln in lines)
+    d.act()
+    d.final_check()
+    assert io.in_bin == 3 and d.outcome() == "SUCCESS"
+
+
+def test_bottle_beside_the_bin_is_not_in_it_when_the_camera_says_so():
+    # Dec 9 T1a: a bottle 0.19 m from the bin's center was dropped as "in the bin"
+    class IO(FakeIO):
+        def look(self, pan):
+            return [(k, x, dict(e, in_bin=False) if k == "bottle" else e) for k, x, e in super().look(pan)]
+    io = IO([(0.03, -0.65, 0.75), (-0.33, -0.70, 0.76), (-0.47, -0.63, 0.76)], bin_xyz=(-0.25, -0.87, 0.87))
+    d = Demo(io, 3, 1, say=lambda t: None)
+    c = d.survey()
+    assert c["bottles_out"] == 3 and c["bottles_already_in_bin"] == 0
+
+
+def test_plan_steps_are_printed_one_per_line():
+    io = FakeIO([(0.0, -0.55, 0.75)], bin_xyz=(0.6, -0.6, 0.3))
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.survey()
+    d.plan_all()
+    assert any(ln.strip().startswith("1. It's upright") for ln in lines)
+    assert any("Drop the claw" in ln for ln in lines)          # fake bottle is on the floor
+
+
+def test_bin_seen_after_the_bottle_only_moves_it_in_without_a_camera_answer():
+    from pill_bottle_nodes.world_robot import bottle_in_bin_box
+    assert bottle_in_bin_box((110, 110, 140, 170), (100, 100, 300, 200), 1.0, 0.9)        # inside, behind the wall
+    assert not bottle_in_bin_box((110, 110, 140, 170), (100, 100, 300, 200), 0.7, 0.9)    # in front of the bin
+    assert not bottle_in_bin_box((60, 110, 110, 170), (100, 100, 300, 200), 1.0, 0.9)     # beside it
+
+
+def test_hunt_picks_up_each_group_as_it_finds_it():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.75, -0.15, 0.05), (-0.5, -0.5, 0.05)])
+    lines = []
+    d = Demo(io, 3, 1, say=lines.append)
+    d.hunt()
+    d.final_check()
+    text = "\n".join(lines)
+    # the two near pan 0 are picked before the third one is even seen
+    assert text.index("Checking the area") < text.index("[1]") < text.index("Bottle 3 of 3")
+    assert io.in_bin == 3 and d.outcome() == "SUCCESS"
+
+
+def test_look_picture_is_labelled_and_blur_is_measured():
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+    try:
+        from pill_bottle_nodes.look_server import label_picture, sharpness
+    except ImportError:
+        pytest.skip("no ROS here")
+    img = (np.random.default_rng(0).random((480, 640, 3)) * 255).astype(np.uint8)
+    found = [("bottle", (0, 0, 0), (-0.3, -0.62, 0.76), {"orientation": "upright", "in_bin": False}),
+             ("bin", (0, 0, 0), (0.11, -0.78, 0.87), {})]
+    out = label_picture(img, None, found)
+    assert out.shape[0] > 640 and out.shape[1] == 480          # rotated upright + a text bar
+    assert sharpness(img) > sharpness(cv2.GaussianBlur(img, (15, 15), 5))

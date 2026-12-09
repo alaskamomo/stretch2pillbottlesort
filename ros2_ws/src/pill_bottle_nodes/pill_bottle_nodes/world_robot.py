@@ -19,7 +19,8 @@ from .geometry import (PLANNER_SETTINGS, box_points, classify_bottle, grasp_cent
 from .world import bin_from_points, plan_drop, pose_from_matrix, scan_clusters, scan_points, to_robot
 
 ROBOT_WORLD_SETTINGS = {
-    "look_tilt": -0.55,            # head tilt for a look-around (rad); about the floor 1.5 m out
+    "look_tilt": -0.40,            # head tilt for a look-around (rad): across a table top about 1 m out (Dec 9; was
+                                   # -0.55, aimed at the floor). Bottles on the floor: ros2 param set /look_server look_tilt -0.6
     "look_settle_s": 1.2,          # wait after a head move (YOLO runs at about 2 Hz)
     "det_conf": 0.40,              # YOLO confidence to accept a bottle/bin while looking around
     "bottle_class": "pill_bottle",
@@ -90,6 +91,14 @@ class RosIO:
         T_odom_base = self.c.matrix("odom", "base_link", det.header.stamp)
         cam_xy = (T_base_cam[0][3], T_base_cam[1][3])
         names = {self.s["bottle_class"]: "bottle", self.s["bin_class"]: "bin"}
+        bins = []                                  # (box, distance from the camera to the bin's front wall)
+        for d in det.detections:
+            if d.name == self.s["bin_class"] and d.confidence >= self.s["det_conf"]:
+                bp = box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=0.30)
+                if len(bp) >= self.s["min_points"]:
+                    bp = _tp(T_base_cam, bp)
+                    wall = min(math.hypot(q[0] - cam_xy[0], q[1] - cam_xy[1]) for q in bp)
+                    bins.append(((d.x_min, d.y_min, d.x_max, d.y_max), wall))
         out = []
         for d in det.detections:
             kind = names.get(d.name)
@@ -102,11 +111,15 @@ class RosIO:
             pts = _tp(T_base_cam, pts)
             extra = {"confidence": round(float(d.confidence), 2)}
             if kind == "bottle":
-                info_b = classify_bottle(pts, radius=PLANNER_SETTINGS["bottle_radius"])
+                info_b = classify_bottle(pts, radius=PLANNER_SETTINGS["bottle_radius"],
+                                         length=PLANNER_SETTINGS["bottle_length"])
                 xyz = tuple(float(v) for v in info_b["center"])
                 extra.update(orientation=info_b["orientation"], tilt_deg=round(info_b["tilt_deg"]),
                              surface_z=round(info_b["surface_z"], 3), axis_yaw=round(info_b["axis_yaw"], 3),
                              num_points=int(len(pts)))
+                dist_cam = math.hypot(xyz[0] - cam_xy[0], xyz[1] - cam_xy[1])
+                extra["in_bin"] = any(bottle_in_bin_box((d.x_min, d.y_min, d.x_max, d.y_max), box, dist_cam, wall)
+                                      for box, wall in bins)
             else:
                 xyz, rim = bin_from_points(pts, cam_xy, self.s["bin_depth_offset_m"])
                 extra.update(rim_z=round(rim, 3))
@@ -326,6 +339,17 @@ class RosIO:
         except Exception:
             pose = None
         return cv2.imwrite(path, draw_map(memory, pose, self.path, title=title))
+
+
+def bottle_in_bin_box(bottle_box, bin_box, bottle_dist, wall_dist, inside_frac=0.7, wall_slack=0.02):
+    """A bottle is IN the bin when most of its box is inside the bin's box (the bin is clear, so bottles show
+    through it) AND it's behind the bin's front wall. A bottle standing in front of or beside the bin isn't."""
+    bx0, by0, bx1, by1 = bottle_box
+    x0, y0, x1, y1 = bin_box
+    area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+    ix = max(0.0, min(bx1, x1) - max(bx0, x0))
+    iy = max(0.0, min(by1, y1) - max(by0, y0))
+    return (ix * iy) / area >= inside_frac and bottle_dist >= wall_dist - wall_slack
 
 
 def base_mode(s):

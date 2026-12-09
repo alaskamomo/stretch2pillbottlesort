@@ -188,9 +188,26 @@ class ActionIO:
             return 0.0
         self._ok_to(f"drive up {d:.2f} m")
         self.tm.stow_for_base()
-        self.tm.move("lift down (out of the camera's view)", joint_lift=float(self.s.get("look_lift", 0.25)))
         self.tm.move("turn to face it", rotate_mobile_base=math.atan2(rel[1], rel[0]))
         self.tm.move(f"drive up {d:.2f} m", translate_mobile_base=d)
+        return d
+
+    def back_up(self, d):
+        """Drive straight back d metres (after looking into the bin up close)."""
+        if d > 0:
+            self.tm.move(f"back up {d:.2f} m", translate_mobile_base=-float(d))
+
+    def go_to(self, xy_odom, max_m=0.6):
+        """Turn to face a spot on the floor and drive there (at most max_m). Returns the distance driven."""
+        from .world import to_robot
+        rel = to_robot(self.pose(), xy_odom[:2])
+        d = min(math.hypot(rel[0], rel[1]), max_m)
+        if d < 0.03:
+            return 0.0
+        self._ok_to(f"move {d:.2f} m")
+        self.tm.stow_for_base()
+        self.tm.move("turn toward the new spot", rotate_mobile_base=math.atan2(rel[1], rel[0]))
+        self.tm.move(f"drive {d:.2f} m", translate_mobile_base=d)
         return d
 
     def bin_reach(self, bin_item, drop_clearance=0.08):

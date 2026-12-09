@@ -25,8 +25,16 @@ DEMO_SETTINGS = {
     # Widen it (e.g. add 30, 60, -180) if the bottles can be anywhere.
     "look_pans_deg": [30.0, 0.0, -30.0, -60.0, -90.0, -120.0, -150.0],
     # bottles still missing after the table-height sweep: sweep again with the camera tilted down at the floor
-    "floor_tilt": -0.85,
-    "bin_check_keep_m": 0.65,      # T1b / demo: drive up until the bin is this far from the base center to look in it
+    "floor_tilt": -0.85,           # T1b / demo floor looks (to the side, the base turns so the arm isn't in view)
+    "floor_tilt_head_only": -0.60, # T1a / T2 floor looks: head only, the base never moves
+    "bin_check_keep_m": 0.45,      # T1b / demo: drive up until the bin's center is this far from the base center (as
+                                   # close as it safely gets), look down into it, count, then back up again
+    "drive_up_max_m": 0.40,        # same as world_robot's: a bottle/bin this little out of reach gets driven up to
+    "start_back_up_m": 0.20,       # T1b / demo: back up this much before searching, in case a bottle is on the
+                                   # floor right next to the base (too close to see or grab)
+    "bin_clear_m": 0.06,           # the claw's path to a bottle must pass at least this far outside the bin
+    "around_bin_steps_deg": [30.0, -30.0, 60.0, -60.0, 90.0, -90.0],   # ...else try coming in from these angles
+    "around_bin_max_move_m": 0.80, # ...driving at most this far to get there
     "close_look_deg": 15.0,        # after a new bottle: look this far either side of that pan, and right at it
     "close_look_radius_m": 0.6,    # ...and take everything within this of it
     "pick_tries": 3,               # grabs per bottle (grasp_server retries inside one PickBottle goal)
@@ -142,13 +150,18 @@ class Demo:
                           f"{orientation_word(it.get('orientation'))}" + (", on the floor" if self.on_floor(it) else ""))
         return new
 
-    def _floor_pass(self, pans, on_new=None):
-        """Same pans, camera tilted down at the floor near the robot. on_new(pan, new) is called for new bottles."""
+    def _floor_pass(self, pans, on_new=None, world=False):
+        """Camera tilted down at the floor near the robot. on_new(pan, new) is called for new bottles.
+        world=True (T1b / demo): pans are room directions and the base may turn for them; otherwise (T1a / T2) head
+        pans with the head-only tilt, the base never moves."""
         self.note("Checking the floor...")
+        tilt = self.s["floor_tilt"] if world else self.s["floor_tilt_head_only"]
         for pan in pans:
             if self.found() >= self.want_bottles and not self.s["full_sweep"]:
                 return
-            new = self._look_and_take(self.io.look(pan, self.s["floor_tilt"]))
+            if world:
+                pan = self._head_pan_for(pan)
+            new = self._look_and_take(self.io.look(pan, tilt))
             if new:
                 self._close_look(pan, new)
                 if on_new:
@@ -270,16 +283,20 @@ class Demo:
             return
         self.bin_checked = True
         b = self.mem.bin()
+        d = 0.0
         if hasattr(self.io, "drive_toward"):
-            d = self.io.drive_toward(b["xyz"], self.s["bin_check_keep_m"], float(self.s.get("drive_up_max_m", 0.4)))
+            d = self.io.drive_toward(b["xyz"], self.s["bin_check_keep_m"], 0.6)
             if d:
-                self.note(f"Drove up {d:.2f} m to the bin to look inside it.")
+                self.note(f"Drove up {d:.2f} m to the bin to look down into it.")
         n = self.io.count_in_bin(b)
         before = len(self.bottles(("already_in_bin",)))
         if hasattr(self.io, "look_near"):        # where the bottles in the bin are
             self._look_and_take([o for o in self.io.look_near(b["xyz"], self.s["bin_radius_m"] + 0.10)
                                  if o[0] == "bottle"])
         located = len(self.bottles(("already_in_bin",)))
+        if d and hasattr(self.io, "back_up"):
+            self.io.back_up(d)
+            self.note(f"Backed up {d:.2f} m again.")
         self.bin_start = max(n or 0, located)
         self.note(f"Checked the bin first: {self.bin_start} pill bottle(s) in it"
                   + (f" (head camera count {n})" if n is not None and n != located else "") + ".")
@@ -326,6 +343,9 @@ class Demo:
     def hunt(self):
         """Sweep. The moment a bottle is seen: look around it for others, then pick up those (farthest from the bin
         first), bin them, and carry on sweeping from there for the rest."""
+        if self.s["start_back_up_m"] > 0 and hasattr(self.io, "back_up"):
+            self.io.back_up(self.s["start_back_up_m"])
+            self.note(f"Backed up {self.s['start_back_up_m']:.2f} m first, in case a bottle is on the floor next to me.")
         start_yaw = self.io.pose()[2]
         self.sweep = [start_yaw + math.radians(p) for p in self.s["look_pans_deg"]]
         self.note(f"Looking for {self.want_bottles} pill bottle(s)...")
@@ -374,7 +394,7 @@ class Demo:
                     self.done.add(bid)
                     k += 1
                     self.fetch(self.mem.get(bid), k)
-            self._floor_pass([self._head_pan_for(a) for a in self.sweep], grab_group)
+            self._floor_pass(list(self.sweep), grab_group, world=True)
         if self.found() < self.want_bottles:
             self.note(f"Only found {self.found()} of {self.want_bottles} bottle(s) after the table and floor sweeps.")
         else:
@@ -402,8 +422,48 @@ class Demo:
             k += 1
             self.fetch(self.mem.get(todo[0]), k)
 
+    def bin_in_the_way(self, robot_xy, bottle_xy):
+        """Would the claw's path from the robot to the bottle (plus a little past it) pass over/into the bin?"""
+        b = self.mem.bin()
+        if b is None:
+            return False
+        bx, by = b["xyz"][0], b["xyz"][1]
+        rx, ry = robot_xy
+        dx, dy = bottle_xy[0] - rx, bottle_xy[1] - ry
+        L = math.hypot(dx, dy) or 1e-6
+        ux, uy = dx / L, dy / L
+        t = max(0.2, min(L + 0.08, (bx - rx) * ux + (by - ry) * uy))      # claw travels from ~0.2 m out to past it
+        px, py = rx + t * ux, ry + t * uy
+        return math.hypot(bx - px, by - py) < self.s["bin_radius_m"] + self.s["bin_clear_m"]
+
+    def avoid_bin(self, it):
+        """The bin is in the claw's way: move round the bottle (same distance, a different angle) to a spot where
+        it isn't, then the pick replans from there. True if the path is clear (now or after moving)."""
+        if not hasattr(self.io, "go_to"):
+            return True
+        x, y, _ = self.io.pose()
+        if not self.bin_in_the_way((x, y), it["xyz"]):
+            return True
+        bx, by = it["xyz"][0], it["xyz"][1]
+        r = max(0.55, min(0.70, math.hypot(x - bx, y - by)))
+        a0 = math.atan2(y - by, x - bx)
+        for step in self.s["around_bin_steps_deg"]:
+            a = a0 + math.radians(step)
+            spot = (bx + r * math.cos(a), by + r * math.sin(a))
+            if math.hypot(spot[0] - x, spot[1] - y) <= self.s["around_bin_max_move_m"] \
+                    and not self.bin_in_the_way(spot, it["xyz"]) \
+                    and math.hypot(spot[0] - self.mem.bin()["xyz"][0], spot[1] - self.mem.bin()["xyz"][1]) > 0.45:
+                self.note(f"  the bin is in the claw's way to {it['id']}: moving round to come in from {step:+.0f} deg")
+                self.io.go_to(spot, self.s["around_bin_max_move_m"])
+                return True
+        self.note(f"  the bin is in the claw's way to {it['id']} and there's no clear angle within reach")
+        return False
+
     def fetch(self, it, k):
         self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])} ({orientation_word(it.get('orientation'))}): picking it up")
+        if not self.avoid_bin(it):
+            self.mem.set_status(it["id"], "not_picked", why="the bin is in the way from every angle it can reach")
+            return
         for round_ in range(self.s["replans"] + 1):
             r = self.io.pick(it, attempts=self.s["pick_tries"]) or {}
             status = r.get("status", "missed")
@@ -457,9 +517,11 @@ class Demo:
     def relocate(self, it):
         """The bottle moved: look around again and take the nearest new bottle as this one. True if found."""
         known = {b["id"] for b in self.bottles()}
-        views = [(math.radians(p), 0.0) for p in self.s["look_pans_deg"]] + \
-                [(math.radians(p), self.s["floor_tilt"]) for p in self.s["look_pans_deg"]]   # table, then the floor
-        for pan, tilt in views:
+        yaw0 = self.io.pose()[2]                     # room directions: the base may turn for the floor looks
+        views = [(yaw0 + math.radians(p), 0.0) for p in self.s["look_pans_deg"]] + \
+                [(yaw0 + math.radians(p), self.s["floor_tilt"]) for p in self.s["look_pans_deg"]]   # table, then floor
+        for a, tilt in views:
+            pan = self._head_pan_for(a)
             for kind, xyz, extra in (self.io.look(pan, tilt) if tilt else self.io.look(pan)):
                 if kind != "bottle" or self.in_bin(xyz):
                     continue
@@ -484,7 +546,7 @@ class Demo:
         n = self.io.count_in_bin(b) if b is not None else None
         self.mem.bin_camera_count = n
         in_bin = len(self.bottles(("in_bin",)))
-        before = len(self.bottles(("already_in_bin",)))
+        before = max(len(self.bottles(("already_in_bin",))), getattr(self, "bin_start", 0))
         self.note(f"Final check: the head camera sees {'?' if n is None else n} bottle(s) in the bin; "
                   f"{in_bin} dropped in + {before} already there; {self.want_bottles} expected.")
         return n
@@ -512,7 +574,7 @@ class Demo:
         cam = self.mem.bin_camera_count
         if self.want_bins == 0:
             return "SUCCESS" if self.mem.bin() is None else "FALSE_POSITIVE"
-        if in_bin == self.want_bottles and (cam is None or cam >= in_bin):
+        if in_bin >= self.want_bottles and (cam is None or cam >= in_bin):
             return "SUCCESS"
         if not self.bottles() and self.want_bottles:
             return "NOT_FOUND"

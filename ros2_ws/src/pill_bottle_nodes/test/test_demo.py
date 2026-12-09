@@ -335,7 +335,7 @@ def test_two_bottles_side_by_side_are_two_bottles():
 def test_bin_out_of_range_stops_before_grabbing():
     class IO(FakeIO):
         def bin_reach(self, b):
-            return False, 0.35, ""
+            return False, 0.75, ""          # well past the 0.40 m it may drive up
     io = IO([(0.0, -0.6, 0.76)], bin_xyz=(1.2, -0.2, 0.3))
     lines = []
     d = Demo(io, 1, 1, say=lines.append)
@@ -375,6 +375,13 @@ class BinIO(FakeIO):
     def drive_toward(self, xyz, keep, max_m):
         self.drove.append(xyz)
         return 0.2
+
+    def back_up(self, d):
+        self.backed = getattr(self, "backed", []) + [round(d, 2)]
+
+    def go_to(self, xy, max_m=0.6):
+        self.went = getattr(self, "went", []) + [xy]
+        return 0.3
 
 
 def test_t1b_drives_up_to_the_bin_and_lists_whats_in_it_before_picking():
@@ -419,3 +426,34 @@ def test_reset_pose_puts_everything_back():
     assert got == {"wrist_extension": 0.0, "joint_wrist_yaw": 3.0, "joint_wrist_pitch": 0.0, "joint_lift": 0.25,
                    "gripper_aperture": 0.10, "joint_head_pan": 0.0, "joint_head_tilt": 0.0}
     assert list(tm.moves[0]) == ["wrist_extension"]            # arm in first, then everything else
+
+
+def test_t1b_backs_up_first_and_after_looking_into_the_bin():
+    io = BinIO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.hunt()
+    text = "\n".join(lines)
+    assert io.backed == [0.2, 0.2]                      # at the start (floor check), and after the close look in the bin
+    assert text.index("Backed up 0.20 m first") < text.index("Drove up 0.20 m to the bin") < text.index("Backed up 0.20 m again")
+
+
+def test_bottle_behind_the_bin_is_approached_from_another_angle():
+    io = BinIO([(0.85, -0.15, 0.76)], bin_xyz=(0.55, -0.10, 0.85))   # bin right between the robot and the bottle
+    lines = []
+    d = Demo(io, 1, 1, say=lines.append)
+    d.survey()
+    assert d.bin_in_the_way((0.0, 0.0), (0.85, -0.15))
+    it = d.mem.get(d.order[0])
+    assert d.avoid_bin(it)
+    spot = io.went[0]
+    assert not d.bin_in_the_way(spot, it["xyz"])                         # the new angle is clear of the bin
+    assert math.hypot(spot[0] - 0.55, spot[1] + 0.10) > 0.45            # and it doesn't park on top of the bin
+    assert any("moving round to come in from" in ln for ln in lines)
+
+
+def test_bottle_beside_the_bin_but_clear_path_doesnt_move():
+    io = BinIO([(0.0, -0.6, 0.76)], bin_xyz=(0.6, -0.4, 0.85))
+    d = Demo(io, 1, 1, say=lambda t: None)
+    d.survey()
+    assert d.avoid_bin(d.mem.get(d.order[0])) and not getattr(io, "went", [])

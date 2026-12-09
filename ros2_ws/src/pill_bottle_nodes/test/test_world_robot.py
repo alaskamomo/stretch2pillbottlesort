@@ -452,25 +452,40 @@ def test_turn_only_drop_gives_up_when_the_bin_is_far():
 
 def test_every_look_clears_the_arm_out_of_the_camera_view():
     io, c, tm = make_io()
-    c.joints.update(wrist_extension=0.3, joint_lift=0.8)
+    c.joints.update(wrist_extension=0.3, joint_lift=1.0)        # held up at the camera
     io.head(0.0, -0.4)
     labels = [m[0] for m in tm.moves]
     assert labels[:3] == ["arm in (out of the camera's view)", "lift down (out of the camera's view)", "look"]
-    assert tm.moves[1][1]["joint_lift"] == pytest.approx(0.25)
+    assert tm.moves[1][1]["joint_lift"] == pytest.approx(0.85)    # down, but never under a table
 
 
-def test_holding_a_bottle_the_arm_only_goes_down_to_the_holding_height():
+def test_arm_at_table_height_is_left_there_never_lowered_under_the_table():
     io, c, tm = make_io()
-    c.joints.update(wrist_extension=0.0, joint_lift=0.9)
-    c.finger = lambda: (-0.03, -8.0)                       # claw closed on a bottle
+    c.joints.update(wrist_extension=0.0, joint_lift=0.80)
+    c.finger = lambda: (-0.03, -8.0)                       # even holding a bottle
     io.head(0.0, -0.4)
-    lift = [m[1]["joint_lift"] for m in tm.moves if "joint_lift" in m[1]]
-    assert lift == [pytest.approx(0.45)]
+    assert [m[0] for m in tm.moves] == ["look"]
+
+
+def test_floor_look_to_the_side_turns_the_base_not_the_head():
+    io, c, tm = make_io()
+    c.joints.update(wrist_extension=0.0, joint_lift=0.85)
+    io.head_or_turn(-1.57, -0.85)
+    turns = [m[1]["rotate_mobile_base"] for m in tm.moves if "rotate_mobile_base" in m[1]]
+    look = [m[1] for m in tm.moves if m[0] == "look"][-1]
+    assert turns == [pytest.approx(-1.57)] and look["joint_head_pan"] == 0.0 and look["joint_head_tilt"] == -0.85
+
+
+def test_table_look_to_the_side_just_turns_the_head():
+    io, c, tm = make_io()
+    c.joints.update(wrist_extension=0.0, joint_lift=0.85)
+    io.head_or_turn(-1.57, -0.4)
+    assert not any("rotate_mobile_base" in m[1] for m in tm.moves)
 
 
 def test_arm_already_down_and_in_no_extra_moves():
     io, c, tm = make_io()
-    c.joints.update(wrist_extension=0.0, joint_lift=0.25)
+    c.joints.update(wrist_extension=0.0, joint_lift=0.85)
     io.head(0.0, -0.4)
     assert [m[0] for m in tm.moves] == ["look"]
 

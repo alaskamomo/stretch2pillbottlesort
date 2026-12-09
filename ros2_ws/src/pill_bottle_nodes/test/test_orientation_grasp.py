@@ -183,3 +183,27 @@ def test_noisy_upright_bottle_is_still_upright():
     ray = np.array([0.05, -0.75, 0.0]) / np.hypot(0.05, 0.75)
     pts = pts + np.outer(rng.normal(0, 0.03, len(pts)), ray)        # 3 cm depth noise along the view
     assert classify_bottle(pts)["orientation"] == "upright"
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.4, 0.8, 1.2, 1.57, 2.0, 2.4, 2.8])   # every way it can point
+@pytest.mark.parametrize("noise", [0.0, 0.01, 0.02])         # D435 at ~0.8 m: about 1 cm
+def test_knocked_over_bottle_is_never_called_upright(yaw, noise):
+    # Dec 9: knocked-over bottles were called upright
+    from pill_bottle_nodes.geometry import classify_bottle
+    rng = np.random.default_rng(int(yaw * 10 + noise * 1000))
+    c, ax, _ = bottle("lying", 0.05, -0.75, 0.75, yaw=yaw)
+    pts = bottle_points(c, ax)
+    ray = np.array([0.05, -0.75, -0.55]) / np.linalg.norm([0.05, -0.75, -0.55])
+    pts = pts + np.outer(rng.normal(0, noise, len(pts)), ray)
+    assert classify_bottle(pts)["orientation"] == "lying"
+
+
+@pytest.mark.parametrize("noise", [0.0, 0.01, 0.02])
+def test_upright_bottle_is_upright_with_noise(noise):
+    from pill_bottle_nodes.geometry import classify_bottle
+    rng = np.random.default_rng(7)
+    c, ax, _ = bottle("upright", 0.05, -0.75, 0.75)
+    pts = bottle_points(c, ax)
+    ray = np.array([0.05, -0.75, -0.55]) / np.linalg.norm([0.05, -0.75, -0.55])
+    pts = pts + np.outer(rng.normal(0, noise, len(pts)), ray)
+    assert classify_bottle(pts)["orientation"] == "upright"

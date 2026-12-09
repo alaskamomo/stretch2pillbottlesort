@@ -33,8 +33,10 @@ ROBOT_WORLD_SETTINGS = {
     "reacquire_m": 0.35,           # a bottle within this of where it should be is the same bottle
     "pick_attempts": 3,
     "base_moves": "all",
-    "look_lift": 0.25,             # lift (m) to lower the arm to before a look, so it isn't in the head camera's view
-    "holding_look_lift": 0.45,     # ...the same while holding a bottle (it hangs below the claw: keep it off the base)
+    "look_lift": 0.85,             # before a look the arm comes in and, if higher, down to this lift (m): above a table
+                                   # (never under it) and below the head camera's line of sight
+    "look_lift_above": 0.95,       # ...only when the lift is above this (the "hold it up to the camera" pose)
+    "floor_turn_rad": 0.6,         # floor looks more than this far to the side: turn the base and look past the front
     "drive_up_max_m": 0.40,        # turn-only mode: a bottle or the bin just out of the arm's reach -> turn to face it,
                                    # drive up this far at most (in total), then replan. 0 = never drive
     "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear
@@ -75,21 +77,27 @@ class RosIO:
         return e is not None and abs(e) >= self.p.get("grip_effort_min", 3.0)
 
     def clear_view(self):
-        """Arm in and lift down, below the head camera's view, before EVERY look (Dec 9: the raised arm hid the
-        bottle and it was 'lost'). Holding a bottle: arm in, lift only down to holding_look_lift so the bottle
-        hanging from the claw stays clear of the base. (The one time the arm is meant to be in view is the
+        """Arm in and (if it's up at the camera) down to look_lift, before EVERY look (Dec 9: the raised arm hid the
+        bottle and it was 'lost'). Same while holding a bottle. (The one time the arm is meant to be in view is the
         "hold it up to the head camera" check, which doesn't go through here.)"""
         j = self.c.joints
-        low = self.s["holding_look_lift"] if self.holding() else self.s["look_lift"]
         if j.get("wrist_extension", 0.0) > 0.02:
             self.tm.move("arm in (out of the camera's view)", wrist_extension=0.0)
-        if j.get("joint_lift", 0.0) > low + 0.03:
-            self.tm.move("lift down (out of the camera's view)", joint_lift=low, joint_wrist_pitch=0.0)
+        if j.get("joint_lift", 0.0) > self.s["look_lift_above"]:
+            self.tm.move("lift down (out of the camera's view)", joint_lift=self.s["look_lift"], joint_wrist_pitch=0.0)
 
     def head(self, pan, tilt):
         self.clear_view()
         pan = max(-4.0, min(1.7, pan))
         self.tm.move("look", joint_head_pan=pan, joint_head_tilt=max(-1.5, min(0.5, tilt)))
+
+    def head_or_turn(self, pan, tilt):
+        """Floor look off to the side: the arm side would be in the picture, so turn the BASE to that direction
+        and look down past the front instead. Table looks just turn the head."""
+        if tilt < -0.6 and abs(pan) > self.s["floor_turn_rad"]:
+            self.rotate(pan)
+            pan = 0.0
+        self.head(pan, tilt)
 
     def look_at_base(self, xyz_base):
         pan, tilt = look_at(self.c.position("link_head_tilt"), xyz_base)

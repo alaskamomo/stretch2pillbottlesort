@@ -126,7 +126,7 @@ class LookServer(SkillServer):
         if g.use_target:
             found = near_target(self.io, xyz(g.target), g.radius or self.io.s["reacquire_m"], kinds)
         else:
-            self.io.head(g.pan, g.tilt if g.tilt else self.io.s["look_tilt"])
+            self.io.head_or_turn(g.pan, g.tilt if g.tilt else self.io.s["look_tilt"])
             det, depth, info = self.io.frame()
             if det is None:                       # the detector was slow this once: wait a bit and try again
                 det, depth, info = self.io.frame()

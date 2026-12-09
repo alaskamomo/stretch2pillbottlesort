@@ -94,14 +94,19 @@ def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=6
     evals, evecs = np.linalg.eigh(cov)          # ascending
     axis = evecs[:, 2]
     tilt = math.degrees(math.acos(min(1.0, abs(axis[2]))))
-    height = float(np.percentile(pts_base[:, 2], 95) - np.percentile(pts_base[:, 2], 5))
+    height = float(np.percentile(pts_base[:, 2], 92) - np.percentile(pts_base[:, 2], 8))
     ray = np.array([c[0], c[1]]) / max(1e-6, math.hypot(c[0], c[1]))      # roughly the camera's line of sight
     across = (pts_base[:, :2] - c[:2]) @ np.array([-ray[1], ray[0]])       # sideways in the picture (little depth noise)
     width = float(np.percentile(across, 95) - np.percentile(across, 5))
     leaning = upright_max_deg <= tilt <= lying_min_deg                    # the shape clearly says "leaning": keep it
-    if height >= 0.6 * length and width <= 0.6 * length and not leaning:   # tall and narrow: standing up
+    # Upright stands ~length tall (8 cm); knocked over only ~its diameter (4 cm), whichever way it points. Dec 9: a
+    # 4.8 cm cut-off called knocked-over bottles upright (noise); now 6.5 cm, and anything under 5.5 cm is lying.
+    if height >= 0.8 * length and width <= 0.6 * length and not leaning:   # tall and narrow: standing up
         orientation = "upright"
         tilt = min(tilt, upright_max_deg - 1.0)
+    elif height <= 2.0 * radius * 1.4 and not leaning:                      # low: knocked over, whatever the shape says
+        orientation = "lying"
+        tilt = max(tilt, lying_min_deg + 1.0)
     elif height <= 2.0 * radius * 0.9 and tilt > upright_max_deg:
         orientation = "lying"
     elif tilt < upright_max_deg:

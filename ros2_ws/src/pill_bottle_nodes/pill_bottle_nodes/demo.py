@@ -277,11 +277,18 @@ class Demo:
         if getattr(self, "bin_ok", None) is not None or not hasattr(self.io, "bin_reach") or self.mem.bin() is None:
             return getattr(self, "bin_ok", True)
         ok, move_up, why = self.io.bin_reach(self.mem.bin())
+        drive_max = float(self.s.get("drive_up_max_m", 0.0))
+        if not ok and 0 < move_up <= drive_max:
+            self.bin_ok = True
+            self.note(f"The bin is {move_up:.2f} m beyond the arm: it will turn, drive up to it and replan when "
+                      "it drops each bottle.")
+            return True
         self.bin_ok = ok
         if ok:
             self.note("The arm can reach the bin from here (turning only).")
         else:
-            self.note(f"The bin is OUT OF RANGE: it would have moved up about {move_up:.2f} m to reach it"
+            self.note(f"The bin is OUT OF RANGE: it's {move_up:.2f} m beyond the arm (it drives up at most "
+                      f"{drive_max:.2f} m)"
                       + (f" ({why})" if why and not move_up else "") + ". Not picking anything up: move the bin "
                       "closer (within about 0.6 m of the robot's center) and run it again.")
         return ok
@@ -407,7 +414,13 @@ class Demo:
                      "the head camera could NOT confirm it's in the claw"))
         self.mem.set_status(it["id"], "picked", grab=grab, verified_in_claw=bool(r.get("verified")),
                             tries=r.get("attempts_used", 1))
-        if not self.io.drop(self.mem.bin()):
+        ok = self.io.drop(self.mem.bin())
+        if not ok:                                   # replan: find the bin again from here and try once more
+            self.note("  couldn't drop it; looking for the bin again and replanning the drop")
+            for p in [math.radians(a) for a in self.s["look_pans_deg"]]:
+                self._look_and_take(self.io.look(p), quiet=True)
+            ok = self.io.drop(self.mem.bin())
+        if not ok:
             self.mem.set_status(it["id"], "held", why="couldn't reach the bin to drop it")
             self.note(f"  {it['id']}: couldn't drop it in the bin. STOPPING: it's still in the claw. Take it out "
                       "by hand (open the claw from the Stretch app or with the runstop).")
@@ -527,9 +540,19 @@ def summarize_plan(seq, it, s=None):
     how = f" When in reach: {GRAB_TEXT[out['grab']]}." if out["grab"] in GRAB_TEXT else ""
     if final.get("next_step") == "drive_base" and final.get("base_translate", 0.0) > 0:
         out["move_up_m"] = round(final["base_translate"], 2)
+        if 0 < out["move_up_m"] <= float(s.get("drive_up_max_m", 0.0)):
+            out["ok"] = True
+            out["text"] = f"{where}. Just out of reach: it will drive up about {out['move_up_m']:.2f} m, then grab it.{how}"
+            out["steps"] += [f"Just out of reach ({out['move_up_m']:.2f} m): turn to face it, drive up about "
+                             f"{out['move_up_m'] + 0.03:.2f} m, look again and replan."] + \
+                ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else []) + \
+                ["Lift it and hold it up to the head camera to check it's in the claw.",
+                 "Turn to the bin, drop it in, and look into the bin to check it's there."]
+            return out
         out["text"] = f"{where}. OUT OF RANGE: it would have moved up about {out['move_up_m']:.2f} m to grab it.{how}"
-        out["steps"] += [f"OUT OF RANGE: it would have moved up about {out['move_up_m']:.2f} m to grab it "
-                         "(driving is off, so it's skipped)."] + ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else [])
+        out["steps"] += [f"OUT OF RANGE: it would have to move up about {out['move_up_m']:.2f} m to grab it "
+                         f"(more than the {float(s.get('drive_up_max_m', 0.0)):.2f} m it may drive), so it's skipped."] + \
+            ([f"Then: {GRAB_TEXT[out['grab']]}."] if how else [])
     elif final.get("next_step") == "drive_base" and final.get("base_translate", 0.0) < 0:
         out["back_up_m"] = round(-final["base_translate"], 2)
         out["text"] = f"{where}. TOO CLOSE: it would back up about {out['back_up_m']:.2f} m first.{how}"

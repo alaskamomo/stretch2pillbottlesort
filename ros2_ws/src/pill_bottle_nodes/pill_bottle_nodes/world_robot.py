@@ -32,7 +32,11 @@ ROBOT_WORLD_SETTINGS = {
     "travel_lift": 0.35,           # lift at least this high before driving, so the arm is above the lidar
     "reacquire_m": 0.35,           # a bottle within this of where it should be is the same bottle
     "pick_attempts": 3,
-    "base_moves": "all",           # all = turn and drive for a grab/drop; rotate = turn in place only (the demo);
+    "base_moves": "all",
+    "drive_up_max_m": 0.40,        # turn-only mode: a bottle or the bin just out of the arm's reach -> turn to face it,
+                                   # drive up this far at most (in total), then replan. 0 = never drive
+    "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear
+                                   # of the table           # all = turn and drive for a grab/drop; rotate = turn in place only (the demo);
                                    # none = never. A bottle it can't reach is reported, not driven to.
                                    # robot.launch.py base_moves:=rotate sets this on grasp_server AND grasp_planner
     "verify_pick": True,
@@ -212,14 +216,39 @@ class RosIO:
         o = _tp(T, [(st.position.x, st.position.y, st.position.z)])[0]
         return tuple(float(v) for v in o)
 
+    def drive_up(self, rel_xy, need_m, what):
+        """Turn-only mode, something just out of reach: turn the front of the base to face it and drive up need_m
+        (+3 cm), within drive_up_max_m in total and never closer than stand_off_m. True if it drove."""
+        r = math.hypot(rel_xy[0], rel_xy[1])
+        d = min(need_m + 0.03, r - self.s["drive_stand_off_m"], self.s["drive_up_max_m"] - self._driven)
+        if need_m <= 0 or d < need_m:
+            self.say(f"   {what} is {need_m:.2f} m out of reach and driving up that far isn't allowed "
+                     f"(max {self.s['drive_up_max_m']:.2f} m total, stay {self.s['drive_stand_off_m']:.2f} m away); skipping it")
+            return False
+        self.say(f"   {what} is {need_m:.2f} m out of reach: turning to face it and driving up {d:.2f} m, then replanning")
+        self.rotate(math.atan2(rel_xy[1], rel_xy[0]))
+        self.translate(d)
+        self._driven += d
+        return True
+
     def reach_plan(self, st):
         """Plan, turn/drive the base, look again at the same bottle, plan again... until 'reach'."""
+        self._driven = 0.0                         # drive_up budget, per bottle
         target = self.to_odom(st)
         for _ in range(self.p["max_base_moves"] + 1):
             plan = self.c.plan(st)
             if plan is None:
                 raise RuntimeError("grasp_planner isn't running")
             self.say(f"   plan [{plan.next_step}]: {plan.message}")
+            if (not plan.success and base_mode(self.s) == "rotate" and plan.next_step == "drive_base"
+                    and plan.base_translate > 0):
+                if not self.drive_up((st.position.x, st.position.y), plan.base_translate, "the bottle"):
+                    return None, st, plan.message
+                st = self.reacquire(target)
+                if st is None:
+                    return None, None, "lost the bottle after driving up to it"
+                target = self.to_odom(st)
+                continue
             if not plan.success:
                 return None, st, plan.message
             if plan.next_step == "reach":
@@ -264,6 +293,7 @@ class RosIO:
         return None, None, None
 
     def drop(self, bin_item):
+        self._driven = 0.0                         # drive_up budget, per drop
         rim = bin_item.get("rim_z")
         bin_odom = bin_item["xyz"]
         for _ in range(self.p["max_base_moves"] + 1):
@@ -280,9 +310,15 @@ class RosIO:
             grasp_c = self.c.position("link_grasp_center")
             g0 = grasp_center_at_yaw0(wrist, grasp_c)
             mode = base_mode(self.s)
+            # grasp_depth 0: the bottle goes over the bin's center, not 7 cm past it
             plan = plan_drop(xyz, rim, self.c.joints["wrist_extension"], self.c.joints["joint_lift"], g0,
-                             dict(PLANNER_SETTINGS, base_moves=mode), self.s["drop_clearance_m"])
+                             dict(PLANNER_SETTINGS, base_moves=mode, grasp_depth=0.0), self.s["drop_clearance_m"])
             self.say(f"   drop plan [{plan['next_step']}]: {plan['message']}")
+            if (not plan["success"] and mode == "rotate" and plan["next_step"] == "drive_base"
+                    and plan["base_translate"] > 0):
+                if not self.drive_up(xyz[:2], plan["base_translate"], "the bin"):
+                    return False
+                continue                                         # look at the bin again and replan
             if not plan["success"]:
                 return False
             if plan["next_step"] == "rotate_base":

@@ -413,3 +413,38 @@ def test_navigator_lidar_check_before_drives():
     assert not ok and hit == 0.5 and io.done == []
     ok, _, _ = move_checked(io, "translate", -0.3, {})   # backing up: clear behind
     assert ok and io.done == [-0.3]
+
+
+class MovingTM(FakeTM):
+    """Turning / driving actually moves the fake robot, so the drop replans from the new spot."""
+    def move(self, label, **joints):
+        super().move(label, **joints)
+        x, y, yaw = self.c.odom_pose
+        if "rotate_mobile_base" in joints:
+            yaw += joints["rotate_mobile_base"]
+        if "translate_mobile_base" in joints:
+            d = joints["translate_mobile_base"]
+            x, y = x + d * math.cos(yaw), y + d * math.sin(yaw)
+        self.c.odom_pose = (x, y, yaw)
+
+
+def test_turn_only_drop_drives_up_to_a_bin_just_out_of_reach_and_replans():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None
+    bin_item = {"id": "bin", "xyz": (0.0, -0.95, 0.0), "rim_z": 0.30}     # ~0.15 m beyond the arm
+    assert io.drop(bin_item)
+    labels = [m[0] for m in tm.moves]
+    drives = [m for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert len(drives) == 1 and 0.0 < drives[0][1]["translate_mobile_base"] <= 0.40
+    assert labels.index(drives[0][0]) < labels.index("reach over the bin") < labels.index("let go")
+
+
+def test_turn_only_drop_gives_up_when_the_bin_is_far():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None
+    assert not io.drop({"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30})
+    assert not any("translate_mobile_base" in m[1] for m in tm.moves)

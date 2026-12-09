@@ -22,7 +22,7 @@ import rclpy
 from . import grasp
 from . import label_reading as lr
 from .client import ask, start
-from .geometry import look_at
+from .geometry import look_at, safe_moves
 from .label_steps import REGRASP_SETTINGS, LabelSteps, make_regrasp
 
 SETTINGS = {
@@ -68,9 +68,15 @@ class TaskManager:
             return True
         if self.p["confirm"] and not ask(f"Next: {text} {joints}?"):
             raise RuntimeError("stopped at your request")
-        ok, msg = self.c.move(**joints)
-        if not ok:
-            raise RuntimeError(f"Move {joints} failed: {msg}")
+        moves, notes = safe_moves(joints)
+        for n in notes:
+            self.say(f"   note: {n}")
+        for i, mv in enumerate(moves):
+            if len(moves) > 1:
+                self.say(f"   {text or 'move'}: step {i + 1} of {len(moves)} ({mv['translate_mobile_base']:+.2f} m)")
+            ok, msg = self.c.move(**mv)
+            if not ok:
+                raise RuntimeError(f"Move {mv} failed: {msg}")
         return True
 
     def stow_for_base(self):

@@ -81,7 +81,25 @@ def quat_to_matrix(tx, ty, tz, qx, qy, qz, qw):
 
 # ---------- orientation from the point cloud ----------
 
-def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0, length=0.08):
+def surface_strip_points(depth_m, box, K, near_m, band=0.20, step=2):
+    """Camera-frame points in a thin strip just BELOW a box in the picture: the table (or floor) the object stands on.
+    near_m: the object's median depth; only pixels within `band` of it count (not the far floor past a table edge)."""
+    h, w = depth_m.shape
+    x1, y1, x2, y2 = [int(round(c)) for c in box]
+    tall = max(4, y2 - y1)
+    top, bot = min(h - 1, y2 + 2), min(h - 1, y2 + 2 + max(6, int(0.35 * tall)))
+    x1, x2 = max(0, x1), min(w - 1, x2)
+    if bot <= top or x2 <= x1:
+        return np.zeros((0, 3))
+    vs, us = np.mgrid[top:bot + 1:step, x1:x2 + 1:step]
+    z = depth_m[vs, us]
+    ok = np.isfinite(z) & (z > 0.1) & (np.abs(z - near_m) < band)
+    us, vs, z = us[ok].astype(float), vs[ok].astype(float), z[ok]
+    fx, fy, cx, cy = K[0], K[4], K[2], K[5]
+    return np.column_stack([(us - cx) * z / fx, (vs - cy) * z / fy, z])
+
+
+def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=60.0, length=0.08, surface_z=None):
     """Classify a bottle from its visible points in base_link (z up).
 
     Returns dict: center (x, y, z), orientation, tilt_deg, axis_yaw, surface_z.
@@ -99,6 +117,20 @@ def classify_bottle(pts_base, radius=0.02, upright_max_deg=30.0, lying_min_deg=6
     across = (pts_base[:, :2] - c[:2]) @ np.array([-ray[1], ray[0]])       # sideways in the picture (little depth noise)
     width = float(np.percentile(across, 95) - np.percentile(across, 5))
     leaning = upright_max_deg <= tilt <= lying_min_deg                    # the shape clearly says "leaning": keep it
+    # Best cue when the table under it is known (surface_z, from the pixels just below its box): how high the TOP of
+    # the bottle is above the table. Upright ~8 cm, knocked over ~4 cm. This works even when the amber plastic gives
+    # depth only on the white cap and the label (Dec 9: upright bottles were called knocked over that way).
+    top = None
+    if surface_z is not None:
+        top = float(np.percentile(pts_base[:, 2], 95)) - float(surface_z)
+        if not (0.0 < top < 2.0 * length):
+            top = None                    # the strip hit something else (the floor past the table edge): ignore it
+    if top is not None and top >= 0.5 * (2.0 * radius + length) + 0.005:   # >= 6.5 cm: standing up
+        return {"center": c, "orientation": "upright", "tilt_deg": min(tilt, upright_max_deg - 1.0),
+                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z)}
+    if top is not None and top <= 2.0 * radius + 0.012:                    # <= 5.2 cm: knocked over
+        return {"center": c, "orientation": "lying", "tilt_deg": max(tilt, lying_min_deg + 1.0),
+                "axis_yaw": math.atan2(axis[1], axis[0]), "surface_z": float(surface_z)}
     # Upright stands ~length tall (8 cm); knocked over only ~its diameter (4 cm), whichever way it points. Dec 9: a
     # 4.8 cm cut-off called knocked-over bottles upright (noise); now 6.5 cm, and anything under 5.5 cm is lying.
     if height >= 0.8 * length and width <= 0.6 * length and not leaning:   # tall and narrow: standing up
@@ -397,3 +429,41 @@ def look_at(head_xyz, target_xyz):
     pan = math.atan2(dy, dx)
     tilt = math.atan2(dz, math.hypot(dx, dy))   # negative = look down
     return pan, tilt
+
+
+# Hard joint limits motion_node checks before anything is sent (driver limits are wider; these keep tests safe).
+MOTION_LIMITS = {
+    "joint_lift": (0.0, 1.1),
+    "wrist_extension": (0.0, 0.52),
+    "joint_wrist_yaw": (-1.75, 4.0),
+    "joint_wrist_pitch": (-1.57, 0.56),
+    "joint_head_pan": (-4.0, 1.7),
+    "joint_head_tilt": (-1.5, 0.5),
+    "gripper_aperture": (-0.03, 0.10),
+    "translate_mobile_base": (-0.5, 0.5),
+    "rotate_mobile_base": (-3.15, 3.15),
+}
+
+
+def safe_moves(joints, limits=MOTION_LIMITS, step_m=0.45):
+    """Make one move request fit motion_node's safe range instead of being refused.
+    A base drive longer than step_m is split into equal steps; a turn is wrapped to +-pi; any other joint
+    outside its range is clamped to the edge. -> (list of move dicts, list of notes about what was clamped)."""
+    notes = []
+    if "translate_mobile_base" in joints and len(joints) == 1:
+        d = float(joints["translate_mobile_base"])
+        n = max(1, int(math.ceil(abs(d) / step_m - 1e-9)))
+        return [{"translate_mobile_base": d / n} for _ in range(n)], notes
+    out = {}
+    for k, v in joints.items():
+        v = float(v)
+        if k == "rotate_mobile_base":
+            v = math.atan2(math.sin(v), math.cos(v))
+        if k in limits:
+            lo, hi = limits[k]
+            c = min(hi, max(lo, v))
+            if abs(c - v) > 1e-6:
+                notes.append(f"{k} {v:.3f} is past its safe limit; using {c:.3f}")
+            v = c
+        out[k] = v
+    return [out], notes

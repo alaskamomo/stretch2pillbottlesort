@@ -16,19 +16,9 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 from pill_bottle_interfaces.srv import MoveJoints
 
 from .common import update_joints, wait_future
+from .geometry import MOTION_LIMITS
 
-# Hard limits checked before anything is sent (driver limits are wider; these keep tests safe).
-LIMITS = {
-    "joint_lift": (0.0, 1.1),
-    "wrist_extension": (0.0, 0.52),
-    "joint_wrist_yaw": (-1.75, 4.0),
-    "joint_wrist_pitch": (-1.57, 0.56),
-    "joint_head_pan": (-4.0, 1.7),
-    "joint_head_tilt": (-1.5, 0.5),
-    "gripper_aperture": (-0.03, 0.10),
-    "translate_mobile_base": (-0.5, 0.5),
-    "rotate_mobile_base": (-3.15, 3.15),
-}
+LIMITS = MOTION_LIMITS
 BASE = {"translate_mobile_base", "rotate_mobile_base"}
 
 

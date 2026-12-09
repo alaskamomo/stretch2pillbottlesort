@@ -207,3 +207,67 @@ def test_upright_bottle_is_upright_with_noise(noise):
     ray = np.array([0.05, -0.75, -0.55]) / np.linalg.norm([0.05, -0.75, -0.55])
     pts = pts + np.outer(rng.normal(0, noise, len(pts)), ray)
     assert classify_bottle(pts)["orientation"] == "upright"
+
+
+# ---- Dec 9 (robot run): upright amber bottles called "knocked over" -------------------------------------------------
+def _cloud(zs, rng, n=300, r=0.02):
+    """Points on the front half of a bottle at the given heights (base_link), 0.7 m out."""
+    z = rng.choice(zs, n)
+    a = rng.uniform(-1.4, 1.4, n)
+    return np.column_stack([0.7 - r * np.cos(a), r * np.sin(a), z]) + rng.normal(0, 0.004, (n, 3))
+
+
+def test_upright_with_depth_only_on_cap_and_label_is_upright():
+    """Amber plastic: depth comes back only from the label (2-6 cm) and the cap (7-8 cm). Height spread alone looks
+    'low', but its top is 8 cm over the table seen just below it."""
+    rng = np.random.default_rng(1)
+    table = 0.70
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        zs = np.concatenate([rng.uniform(table + 0.03, table + 0.055, 50), rng.uniform(table + 0.07, table + 0.08, 50)])
+        info = classify_bottle(_cloud(zs, rng), surface_z=table + rng.normal(0, 0.004))
+        assert info["orientation"] == "upright", seed
+
+
+def test_knocked_over_with_table_below_is_lying():
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        table = 0.70
+        zs = rng.uniform(table + 0.005, table + 0.04, 100)
+        pts = _cloud(zs, rng)
+        pts[:, 1] *= 2.0                                  # lying sideways: wider than tall
+        info = classify_bottle(pts, surface_z=table + rng.normal(0, 0.004))
+        assert info["orientation"] == "lying", seed
+
+
+def test_bad_surface_is_ignored():
+    """The strip under the box hit the floor past the table edge: fall back to the shape rules."""
+    rng = np.random.default_rng(3)
+    table = 0.70
+    zs = rng.uniform(table, table + 0.08, 200)
+    assert classify_bottle(_cloud(zs, rng), surface_z=0.0)["orientation"] == "upright"
+
+
+def test_surface_strip_points_reads_the_table_under_the_box():
+    from pill_bottle_nodes.geometry import surface_strip_points
+    depth = np.full((480, 640), 0.0)
+    depth[300:400, 300:340] = 0.80              # bottle
+    depth[400:480, 280:360] = 0.78              # table just below it (a bit closer)
+    depth[440:480, 0:640] = np.where(depth[440:480, 0:640] > 0, depth[440:480, 0:640], 3.0)   # far floor elsewhere
+    K = [600, 0, 320, 0, 600, 240, 0, 0, 1]
+    pts = surface_strip_points(depth, (300, 300, 340, 400), K, near_m=0.80)
+    assert len(pts) > 10 and np.allclose(pts[:, 2], 0.78)
+
+
+def test_long_base_moves_are_split_not_refused():
+    """Robot run Dec 9: 'translate_mobile_base = 0.509 is outside the safe range'. Now it goes in steps."""
+    from pill_bottle_nodes.geometry import MOTION_LIMITS, safe_moves
+    moves, notes = safe_moves({"translate_mobile_base": 0.509})
+    assert len(moves) == 2 and abs(sum(m["translate_mobile_base"] for m in moves) - 0.509) < 1e-9
+    assert all(abs(m["translate_mobile_base"]) <= MOTION_LIMITS["translate_mobile_base"][1] for m in moves)
+    moves, _ = safe_moves({"translate_mobile_base": -0.8})
+    assert len(moves) == 2 and all(-0.5 <= m["translate_mobile_base"] < 0 for m in moves)
+    moves, notes = safe_moves({"joint_lift": 1.13, "wrist_extension": 0.3})
+    assert moves == [{"joint_lift": 1.1, "wrist_extension": 0.3}] and notes
+    moves, notes = safe_moves({"rotate_mobile_base": 3.2})
+    assert -3.15 <= moves[0]["rotate_mobile_base"] <= 3.15

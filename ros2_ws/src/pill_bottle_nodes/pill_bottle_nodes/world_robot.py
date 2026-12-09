@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from .common import depth_to_meters
-from .geometry import (PLANNER_SETTINGS, box_points, classify_bottle, grasp_center_at_yaw0, look_at,
+from .geometry import (PLANNER_SETTINGS, box_points, classify_bottle, surface_strip_points, grasp_center_at_yaw0, look_at,
                        transform_points, wrap)
 from .world import bin_from_points, plan_drop, pose_from_matrix, scan_clusters, scan_points, to_robot
 
@@ -143,11 +143,14 @@ class RosIO:
             pts = box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=band)
             if len(pts) < self.s["min_points"]:
                 continue
+            near = float(np.median(pts[:, 2]))                     # camera depth of the object (before _tp)
             pts = _tp(T_base_cam, pts)
             extra = {"confidence": round(float(d.confidence), 2)}
             if kind == "bottle":
+                strip = surface_strip_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, near)
+                surf = float(np.median(_tp(T_base_cam, strip)[:, 2])) if len(strip) >= 10 else None
                 info_b = classify_bottle(pts, radius=PLANNER_SETTINGS["bottle_radius"],
-                                         length=PLANNER_SETTINGS["bottle_length"])
+                                         length=PLANNER_SETTINGS["bottle_length"], surface_z=surf)
                 xyz = tuple(float(v) for v in info_b["center"])
                 extra.update(orientation=info_b["orientation"], tilt_deg=round(info_b["tilt_deg"]),
                              surface_z=round(info_b["surface_z"], 3), axis_yaw=round(info_b["axis_yaw"], 3),

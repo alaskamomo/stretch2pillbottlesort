@@ -76,10 +76,12 @@ def test_plan_reach_on_arm_side():
     r = plan_grasp((0.01, -0.9, 0.79), "upright", 0.75, 0.0, ext=0.1, lift=0.8, g0=g0, p=P)
     assert r["next_step"] == "reach" and r["success"]
     # end caps reach the bottle at 0.1 + (-0.6 - -0.9) = 0.4; the grasp goes grasp_depth further, mid-finger
-    assert abs(r["arm_grasp"] - (0.4 + P["grasp_depth"])) < 1e-9
-    assert abs(r["arm_pregrasp"] - 0.3) < 1e-9       # pregrasp: end caps still 10 cm short
+    tilt = P["wrist_pitch_length"] * (1 - math.cos(P["normal_pitch"]))     # claw tilted down slightly (Dec 10)
+    assert abs(r["arm_grasp"] - (0.4 + P["grasp_depth"] + tilt)) < 1e-9
+    assert abs(r["arm_pregrasp"] - (0.3 + tilt)) < 1e-9       # pregrasp: end caps still 10 cm short
     assert r["grasp_depth"] == P["grasp_depth"]
-    assert abs(r["lift"] - (0.8 + 0.75 + held_height(P) - 0.75)) < 1e-9
+    lift_tilt = P["wrist_pitch_length"] * math.sin(-P["normal_pitch"])
+    assert abs(r["lift"] - (0.8 + 0.75 + held_height(P) - 0.75 + lift_tilt)) < 1e-9
     assert r["base_translate"] == 0.0
 
 
@@ -106,11 +108,12 @@ def test_plan_turns_when_bottle_on_left():
 def test_plan_lines_up_lying_bottle():
     g0 = (0.0, -0.6, 0.3)
     # 0.85 m to the side: in reach for the drop-claw grab, which needs ~6 cm more arm than a straight wrist
-    r = plan_grasp((0.0, -0.85, 0.02), "lying", 0.0, 0.0, ext=0.1, lift=0.4, g0=g0, p=P)   # axis along x
+    P_ = dict(P, floor_z=-1.0)            # the drop-claw grab (the floor now uses the cap grab)
+    r = plan_grasp((0.0, -0.85, 0.02), "lying", 0.0, 0.0, ext=0.1, lift=0.4, g0=g0, p=P_)   # axis along x
     # not turned in place any more (that swung the bottle off the arm line and looped, T19): it heads for the
     # spot beside the bottle where the bottle runs along the arm
     assert r["next_step"] in ("rotate_base", "drive_base") and "spot beside" in r["message"]
-    ok = plan_grasp((0.0, -0.85, 0.02), "lying", 0.0, math.pi / 2, ext=0.1, lift=0.4, g0=g0, p=P)
+    ok = plan_grasp((0.0, -0.85, 0.02), "lying", 0.0, math.pi / 2, ext=0.1, lift=0.4, g0=g0, p=P_)
     assert ok["next_step"] == "reach" and ok["grab"] == "drop_claw"
 
 

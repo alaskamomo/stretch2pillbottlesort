@@ -14,6 +14,8 @@
 # Models: MODEL=~/pill_bottle_robot/final_pill_bottle.pt  ORIENT_MODEL=~/pill_bottle_robot/orientation_cls.pt
 # Demo tests (robot mode "demo") run the skill nodes HERE to save the robot's power. If that gives trouble over the
 # network, SKILLS=robot ./run_laptop.sh friday   runs them on the robot instead (then use ./run_robot.sh grasp).
+# SAM 3 masks (Dec 11): SAM3=on ./run_laptop.sh t2   also starts sam3_masker; the robot asks it for masks only when
+# the bin is in view (before a drop, counting the bin, a bottle's box overlapping the bin's). Needs sam3.pt.
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
 set -u        # after sourcing: the ROS setup scripts use unset variables
@@ -22,6 +24,8 @@ ORIENT_MODEL="${ORIENT_MODEL:-$HOME/pill_bottle_robot/orientation_cls.pt}"
 LOGDIR="$HOME/pill_tests/run_logs/$(date +%Y%m%d_%H%M%S)"
 WAIT_S="${WAIT_S:-8}"        # seconds for the nodes (YOLO) to load before the tester starts
 SKILLS="${SKILLS:-laptop}"    # laptop | robot: where look_server / grasp_server run for the demo tests
+SAM3="${SAM3:-off}"           # on = also start sam3_masker (SAM 3 masks when the bin is in view). SAM3=on ./run_laptop.sh t2
+SAM3_MODEL="${SAM3_MODEL:-$HOME/pill_bottle_robot/sam3.pt}"
 
 # name | ticket | robot mode | what to start (stage, or "bt" for bottle_tracking) | tester command
 TESTS=(
@@ -102,6 +106,7 @@ for name in "${NAMES[@]}"; do
     extra=()
     case "$stage" in orientation|arm) [ -f "$ORIENT_MODEL" ] && extra=(orientation_model:="$ORIENT_MODEL") ;; esac
     case "$stage" in demo|grip|t2) [ "$SKILLS" = "robot" ] && extra+=(skills:=false) ;; esac
+    [ "$SAM3" = "on" ] && extra+=(sam3:=true sam3_model:="$SAM3_MODEL")
     setsid ros2 launch pill_bottle_nodes laptop.launch.py stage:="$stage" "${extra[@]}" >"$log" 2>&1 &
   fi
   LAUNCH_PID=$!

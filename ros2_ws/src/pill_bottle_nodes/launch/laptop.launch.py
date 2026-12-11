@@ -10,6 +10,7 @@
 # If the skill nodes have trouble over the network, run them on the robot instead: ./run_robot.sh grasp and
 #   ros2 launch pill_bottle_nodes laptop.launch.py stage:=demo skills:=false
 # orientation_model:=/path/orientation_cls.pt also starts orientation_classifier (T17) wherever the localizer runs.
+# sam3:=true also starts sam3_masker (SAM 3 masks, only when the robot asks: bin in view). Needs sam3.pt.
 import os
 
 from launch import LaunchDescription
@@ -56,6 +57,8 @@ def make_nodes(context):
         names = [n for n in names if n not in SKILLS]
     if arg("record").lower() in ("false", "0", "no"):
         names = [n for n in names if n != "demo_recorder"]
+    if arg("sam3").lower() in ("true", "1", "yes") and "bottle_detector" in names:
+        names.append("sam3_masker")             # SAM 3 masks on request (look_server / grasp_server ask for them)
     nodes = []
     for name in names:
         params = {}
@@ -67,6 +70,8 @@ def make_nodes(context):
             params["rotate"] = arg("rotate")
         if name == "orientation_classifier":
             params["model_path"] = os.path.expanduser(orientation_model)
+        if name == "sam3_masker":
+            params["model_path"] = os.path.expanduser(arg("sam3_model"))
         nodes.append(Node(package="pill_bottle_nodes", executable=name, name=name, output="screen",
                           parameters=[params]))
     return nodes
@@ -86,5 +91,8 @@ def generate_launch_description():
         DeclareLaunchArgument("base_moves", default_value="rotate",
                               description="grasp_server: rotate (turn only, demo) | none | all"),
         DeclareLaunchArgument("record", default_value="true", description="demo/t2/grip: start demo_recorder"),
+        DeclareLaunchArgument("sam3", default_value="false",
+                              description="true = also start sam3_masker (SAM 3 masks when the bin is in view)"),
+        DeclareLaunchArgument("sam3_model", default_value="~/pill_bottle_robot/sam3.pt"),
         OpaqueFunction(function=make_nodes),
     ])

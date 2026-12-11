@@ -12,7 +12,7 @@ import pytest
 from pill_bottle_nodes.geometry import PLANNER_SETTINGS as P
 from pill_bottle_nodes.geometry import classify_bottle
 from pill_bottle_nodes.orientation import ORIENTATION_SETTINGS, fuse_orientation
-from pill_bottle_nodes.orientation_grasp import check_plan, describe, move_base, plan_sequence
+from pill_bottle_nodes.orientation_grasp import grip_height, check_plan, describe, move_base, plan_sequence
 
 LIFT, EXT = 0.6, 0.0
 G0 = (0.0, -0.30, LIFT - 0.05)          # grasp center with the arm in and the wrist straight out
@@ -80,7 +80,7 @@ def test_lying_bottle_ends_up_along_the_arm(yaw_deg):
 
 def test_upright_grip_is_low_on_the_bottle():
     _, seq, ok, _, _, info = pipeline("upright", 0.05, -0.75, 0.75)
-    gz = G0[2] + (seq["final"]["lift"] - LIFT)
+    gz = grip_height(seq["final"], LIFT, G0, P)            # the claw is tilted down slightly (Dec 10)
     assert ok and abs(gz - info["surface_z"] - held_height(P)) < 0.015   # the middle, or just high enough for the camera mount
 
 
@@ -93,9 +93,10 @@ def test_too_high_is_out_of_range_not_a_bad_grab(orientation):
 
 def test_wrong_orientation_is_caught():
     """If the robot thought a lying bottle was upright, the check flags the plan."""
+    p = dict(P, floor_z=-1.0)
     center, axis, surface = bottle("lying", 0.05, -0.75, 0.0, yaw=math.pi / 2)
-    seq = plan_sequence(center, "upright", surface, math.pi / 2, EXT, LIFT, G0, P)
-    ok, _, reasons = check_plan("lying", seq, surface, LIFT, G0, P)
+    seq = plan_sequence(center, "upright", surface, math.pi / 2, EXT, LIFT, G0, p)
+    ok, _, reasons = check_plan("lying", seq, surface, LIFT, G0, p)
     assert not ok and any("expected 'drop_claw'" in r for r in reasons)
 
 
@@ -110,7 +111,7 @@ def test_move_base_matches_the_planner_convention():
 def test_describe_lists_every_step():
     _, seq, _, _, _, _ = pipeline("upright", 1.6, 0.6, 0.0)
     lines = describe(seq, LIFT, G0)
-    assert len(lines) == len(seq["steps"]) and lines[-1].split(". ")[1].startswith("normal grab")
+    assert len(lines) == len(seq["steps"]) and lines[-1].split(". ")[1].startswith("cap grab")   # floor
 
 
 def test_random_spots_never_loop():
@@ -131,7 +132,7 @@ def test_random_spots_never_loop():
 def test_upright_on_a_table_is_a_normal_grab():
     _, seq, ok, kind, reasons, _ = pipeline("upright", 0.05, -0.75, 0.75)
     assert ok, reasons
-    assert seq["final"]["grab"] == "normal" and seq["final"]["wrist_pitch"] == 0.0
+    assert seq["final"]["grab"] == "normal" and seq["final"]["wrist_pitch"] == P["normal_pitch"]
 
 
 def test_knocked_over_up_high_falls_back_to_the_normal_grab():
@@ -146,19 +147,23 @@ def test_knocked_over_up_high_falls_back_to_the_normal_grab():
 def test_knocked_over_or_tilted_drops_the_claw(orientation, surface):
     _, seq, ok, kind, reasons, _ = pipeline(orientation, 0.05, -0.75, surface, yaw=0.7)
     assert ok, reasons
-    assert seq["final"]["grab"] == "drop_claw" and seq["final"]["wrist_pitch"] == P["drop_pitch"]
+    if surface < P["floor_z"]:              # floor: claw straight down (Dec 10)
+        assert seq["final"]["grab"] == "cap" and seq["final"]["wrist_pitch"] == P["cap_pitch"]
+    else:
+        assert seq["final"]["grab"] == "drop_claw" and seq["final"]["wrist_pitch"] == P["drop_pitch"]
 
 
-def test_upright_on_the_floor_too_low_for_the_normal_grab_drops_the_claw():
-    """The lift can't get the straight claw low enough (here: lift_min raised so the floor is out of reach)."""
-    p = dict(P, lift_min=0.15)
+def test_upright_on_the_floor_is_grabbed_by_the_cap_from_above():
+    p = dict(P)
     center, axis, surface = bottle("upright", 0.05, -0.75, 0.0)
     seq = plan_sequence(center, "upright", surface, 0.0, EXT, LIFT, G0, p)
     assert seq["ok"], seq["reason"]
-    assert seq["final"]["grab"] == "drop_claw" and seq["final"]["lift"] >= p["lift_min"]
+    f = seq["final"]
+    assert f["grab"] == "cap" and f["wrist_pitch"] == p["cap_pitch"] and f["grasp_depth"] == 0.0
     ok, kind, reasons = check_plan("upright", seq, surface, LIFT, G0, p)
     assert ok, reasons
-    assert "drop the claw" in kind
+    gz = grip_height(f, LIFT, G0, p)        # fingertips just below the bottle's top: on the cap
+    assert gz == pytest.approx(surface + p["bottle_length"] - p["cap_grip_down"], abs=0.01)
     # the same bottle on a table stays a normal grab
     center, axis, surface = bottle("upright", 0.05, -0.75, 0.75)
     assert plan_sequence(center, "upright", surface, 0.0, EXT, LIFT, G0, p)["final"]["grab"] == "normal"
@@ -166,11 +171,11 @@ def test_upright_on_the_floor_too_low_for_the_normal_grab_drops_the_claw():
 
 def test_drop_claw_reaches_further_and_lifts_higher_for_the_tilted_wrist():
     from pill_bottle_nodes.geometry import choose_grab
-    grab, pitch, gz, lift_grasp, extra = choose_grab("lying", 0.0, LIFT, G0, P)
+    grab, pitch, gz, lift_grasp, extra = choose_grab("lying", 0.75, LIFT, G0, P)    # on a table
     L = P["wrist_pitch_length"]
     assert grab == "drop_claw" and extra == pytest.approx(L * (1 - math.cos(pitch)))
     assert lift_grasp == pytest.approx(LIFT + (gz - G0[2]) + L * math.sin(-pitch))
-    assert gz == pytest.approx(P["drop_min_z"])
+    assert gz == pytest.approx(0.75 + P["drop_min_z"])
 
 
 def test_noisy_upright_bottle_is_still_upright():

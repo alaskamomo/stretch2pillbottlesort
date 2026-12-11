@@ -38,6 +38,24 @@ def box_rotated_to_raw(box, raw_w, raw_h, rotate):
 
 # ---------- depth -> 3D ----------
 
+def mask_points(depth_m, mask, K, band=0.06, step=2):
+    """Like box_points, but only the pixels in a SAM 3 mask (bool HxW): no table/wall/other objects in it."""
+    h, w = depth_m.shape
+    if mask is None or mask.shape != (h, w):
+        return np.zeros((0, 3))
+    vs, us = np.nonzero(mask[::step, ::step])
+    vs, us = vs * step, us * step
+    z = depth_m[vs, us]
+    ok = np.isfinite(z) & (z > 0.1) & (z < 6.0)
+    if ok.sum() < 10:
+        return np.zeros((0, 3))
+    med = np.median(z[ok])
+    ok &= np.abs(z - med) < band
+    us, vs, z = us[ok].astype(float), vs[ok].astype(float), z[ok]
+    fx, fy, cx, cy = K[0], K[4], K[2], K[5]
+    return np.column_stack([(us - cx) * z / fx, (vs - cy) * z / fy, z])
+
+
 def box_points(depth_m, box, K, band=0.06, step=2):
     """3D points (camera optical frame) for the depth pixels inside a box that belong to the bottle.
 
@@ -187,6 +205,8 @@ PLANNER_SETTINGS = {
     # Two grabs only. NORMAL: upright bottle, wrist straight, side grab low on the bottle. DROP THE CLAW: the wrist
     # tilts down onto the bottle, for a knocked-over (or tilted) bottle, and for an upright one too low for the
     # normal grab (on the floor). Same numbers as the T1/T3 floor grab (bottle_tracking ArmConfig).
+    "normal_pitch": -0.20,         # normal grab (upright, table): claw tilted down slightly (~11 deg), open, sliding
+                                   # in to the middle of the claw (Dec 10). 0 = level.
     "drop_pitch": -0.9,            # wrist pitch for the drop-claw grab (rad, negative = down, about -52 deg)
     "wrist_pitch_length": 0.16,    # wrist pitch joint to the grasp center (m), measured by calibrate_arm
     "drop_min_z": 0.06,            # keep the grasp center at least this high off the surface (m)
@@ -195,10 +215,21 @@ PLANNER_SETTINGS = {
     # X m" / "would back up X m" instead of a drive (plan_turn_only).
     "base_moves": "all",
     "turn_line_tol": 0.03,         # turn-only: bottle within this of the arm line (along the base) = lined up (m)
+    # FLOOR bottles (Dec 10): grab by the CAP, claw pointing straight down, coming down from above.
+    "floor_z": 0.10,               # a bottle whose surface is below this (m) is on the floor
+    "cap_pitch": -1.57,            # wrist pitch for the cap grab (rad): claw straight down
+    "cap_grip_down": 0.025,        # fingertips go this far below the bottle's top, so the pads close on the cap (m)
+    "cap_min_z": 0.015,            # fingertips never closer than this to the floor (m)
 }
 
 GRAB_NAMES = {"normal": "normal grab (wrist straight, side grab low on the bottle)",
-              "drop_claw": "drop the claw (wrist tilted down onto the bottle)"}
+              "drop_claw": "drop the claw (wrist tilted down onto the bottle)",
+              "cap": "cap grab (floor: claw straight down onto the cap)"}
+
+
+GRAB_LEAD = {"normal": "Normal grab (middle of the claw, from above): ",
+             "drop_claw": "Drop the claw (raise it over the bottle, wrist tilted down): ",
+             "cap": "Cap grab (floor: claw straight down onto the cap): "}
 
 
 def held_height(p):
@@ -216,11 +247,22 @@ def choose_grab(orientation, surface_z, lift, g0, p):
     knocked-over bottle up high), the normal straight-wrist grab across it. Tilting the wrist lowers the grasp center by
     L*sin(-pitch) and pulls it back toward the wrist by L*(1-cos(pitch)), so the lift goes up and the arm reaches
     further by those amounts."""
+    if surface_z < p.get("floor_z", 0.10):
+        # On the floor: claw straight down from above. Upright: by the cap. Knocked over: across it (the claw
+        # can't tell which end the cap is on).
+        pitch, L = p.get("cap_pitch", -1.57), p["wrist_pitch_length"]
+        top = surface_z + (p["bottle_length"] if orientation == "upright" else 2 * p["bottle_radius"])
+        gz = max(top - p.get("cap_grip_down", 0.025), surface_z + p.get("cap_min_z", 0.015))
+        lift_grasp = lift + (gz - g0[2]) + L * math.sin(-pitch)
+        return "cap", pitch, gz, lift_grasp, L * (1 - math.cos(pitch))
     if orientation == "upright":
         gz = surface_z + held_height(p)
-        lift_grasp = lift + (gz - g0[2])
+        np_, L = p.get("normal_pitch", 0.0), p["wrist_pitch_length"]
+        lift_grasp = lift + (gz - g0[2]) + L * math.sin(-np_)
+        if lift_grasp > p["lift_max"]:            # up high: the tilt needs more lift than it has -> claw level
+            np_, lift_grasp = 0.0, lift + (gz - g0[2])
         if lift_grasp >= p["lift_min"]:
-            return "normal", 0.0, gz, lift_grasp, 0.0
+            return "normal", np_, gz, lift_grasp, L * (1 - math.cos(np_))
         center = surface_z + p["bottle_length"] / 2
     else:
         center = surface_z + p["bottle_radius"]
@@ -253,6 +295,14 @@ def _axis_off_arm(axis_yaw):
     return min(off, math.pi - off)
 
 
+def _real_surface(bz, orientation, surface_z, p):
+    """Safety: a bottle whose center is up at table height is never treated as a floor bottle, even if its surface
+    height came out wrong (a floor-style cap grab at table height would drive the claw into the table)."""
+    if surface_z < p.get("floor_z", 0.10) and bz > 0.30:
+        return bz - (p["bottle_length"] / 2 if orientation == "upright" else p["bottle_radius"])
+    return surface_z
+
+
 def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     """Decide the next move toward the bottle.
 
@@ -265,6 +315,7 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     bx, by, bz = bottle
     if orientation != "upright":
         orientation = "lying"                  # two grabs only: tilted bottles are handled like knocked-over ones
+    surface_z = _real_surface(bz, orientation, surface_z, p)
     grab, pitch, gz, lift_grasp, extra = choose_grab(orientation, surface_z, lift, g0, p)
     out = dict(success=True, next_step="reach", base_rotate=0.0, base_translate=0.0, lift_clear=0.0,
                lift=0.0, arm_pregrasp=0.0, arm_grasp=0.0, wrist_yaw=0.0, wrist_pitch=0.0, grab=grab,
@@ -275,9 +326,10 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     #    claw must close across it, so the bottle's axis has to run along the arm. Turning in place to line it up swings the bottle off the arm line (the arm is to the side
     #    of the base), so instead go to the spot beside the bottle where both are true: turn toward that spot,
     #    drive there, then turn so the arm faces the bottle.
-    arm_now = ext + (g0[1] - by) + p["grasp_depth"] + extra
+    depth = 0.0 if grab == "cap" else p["grasp_depth"]
+    arm_now = ext + (g0[1] - by) + depth + extra
     lying_ready = (_axis_off_arm(axis_yaw) <= math.radians(p["lying_align_deg"]) and by < -p["front_band"]
-                   and p["arm_min_grasp"] <= arm_now - p["grasp_depth"] and arm_now <= p["arm_max"])
+                   and p["arm_min_grasp"] <= arm_now - depth and arm_now <= p["arm_max"])
     if orientation == "lying" and not lying_ready:
         best = None
         for a in (axis_yaw, axis_yaw + math.pi):           # the arm can point along the bottle either way
@@ -324,7 +376,7 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
 
     # 3) On the arm's side: how far must the arm reach? (a tilted wrist needs `extra` more)
     arm_tips = ext + (g0[1] - by) + extra      # end caps at the bottle's center
-    arm_grasp = arm_tips + p["grasp_depth"]    # bottle in the middle of the fingers
+    arm_grasp = arm_tips + depth               # bottle in the middle of the fingers
     if arm_grasp > p["arm_max"] or arm_tips < p["arm_min_grasp"]:
         out.update(next_step="rotate_base", base_rotate=wrap(math.atan2(by, bx)),
                    message=(f"Arm would need {arm_grasp:.2f} m (range {p['arm_min_grasp']:.2f}-{p['arm_max']:.2f}); "
@@ -350,11 +402,10 @@ def plan_grasp(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     out.update(base_translate=dx if abs(dx) > p["drive_tol"] else 0.0,
                lift_clear=lift_clear, lift=lift_grasp,
                arm_pregrasp=max(0.0, arm_tips - p["pregrasp_gap"]), arm_grasp=arm_grasp,
-               grasp_depth=p["grasp_depth"],
+               grasp_depth=depth,
                wrist_yaw=0.0, wrist_pitch=pitch,
-               message=(("Drop the claw (wrist tilted down): " if grab == "drop_claw" else "Normal grab: ")
-                        + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
-                        f"({p['grasp_depth'] * 100:.0f} cm past the end caps), base {dx:+.3f} m."))
+               message=(GRAB_LEAD[grab] + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
+                        f"({depth * 100:.0f} cm past the end caps), base {dx:+.3f} m."))
     return out
 
 
@@ -365,6 +416,7 @@ def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     the base WOULD have to move up (or back up), so T1a can report it and the demo skips that bottle."""
     bx, by, bz = bottle
     orient = "upright" if orientation == "upright" else "lying"
+    surface_z = _real_surface(bz, orient, surface_z, p)
     grab, pitch, gz, lift_grasp, extra = choose_grab(orient, surface_z, lift, g0, p)
     out = dict(success=True, next_step="reach", base_rotate=0.0, base_translate=0.0, lift_clear=0.0,
                lift=0.0, arm_pregrasp=0.0, arm_grasp=0.0, wrist_yaw=0.0, wrist_pitch=0.0, grab=grab,
@@ -380,8 +432,9 @@ def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
     y_line = -math.sqrt(r * r - ax * ax)             # where the turn puts it: on the arm line, arm side
     turn = wrap(math.atan2(by, bx) - math.atan2(y_line, ax))
 
+    depth = 0.0 if grab == "cap" else p["grasp_depth"]   # cap grab comes straight down: no push past the caps
     arm_tips = ext + (g0[1] - y_line) + extra        # end caps at the bottle's center, after the turn
-    arm_grasp = arm_tips + p["grasp_depth"]          # bottle in the middle of the fingers
+    arm_grasp = arm_tips + depth                     # bottle in the middle of the fingers
     if arm_grasp > p["arm_max"]:
         d = arm_grasp - p["arm_max"]
         out.update(success=False, next_step="drive_base", base_translate=d,
@@ -394,7 +447,7 @@ def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
                    message=f"Too close for the arm: would back up about {d:.2f} m to grab it (base driving is off).")
         return out
     arm_tips = max(arm_tips, p["arm_min_grasp"])
-    arm_grasp = arm_tips + p["grasp_depth"]
+    arm_grasp = arm_tips + depth
     if orient == "lying":
         off = _axis_off_arm(wrap(axis_yaw - turn))
         if off > math.radians(p["lying_align_deg"]):
@@ -416,11 +469,9 @@ def plan_turn_only(bottle, orientation, surface_z, axis_yaw, ext, lift, g0, p):
         return out
     out.update(lift_clear=min(lift_grasp + p["safe_clearance"], p["lift_max"]), lift=lift_grasp,
                arm_pregrasp=max(0.0, arm_tips - p["pregrasp_gap"]), arm_grasp=arm_grasp,
-               grasp_depth=p["grasp_depth"], wrist_yaw=0.0, wrist_pitch=pitch,
-               message=(("Drop the claw (raise it over the bottle, wrist tilted down): " if grab == "drop_claw"
-                         else "Normal grab (middle of the claw): ")
-                        + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
-                        f"({p['grasp_depth'] * 100:.0f} cm past the end caps)."))
+               grasp_depth=depth, wrist_yaw=0.0, wrist_pitch=pitch,
+               message=(GRAB_LEAD[grab] + f"lift {lift_grasp:.3f} m, arm {arm_grasp:.3f} m "
+                        f"({depth * 100:.0f} cm past the end caps)."))
     return out
 
 

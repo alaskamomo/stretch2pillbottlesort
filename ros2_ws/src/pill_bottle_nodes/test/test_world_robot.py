@@ -39,7 +39,7 @@ def _stub_ros():
                  "std_msgs.msg", "tf2_ros", "pill_bottle_interfaces", "pill_bottle_interfaces.msg",
                  "pill_bottle_interfaces.srv", "pill_bottle_interfaces.action", "control_msgs", "control_msgs.action", "trajectory_msgs",
                  "trajectory_msgs.msg", "geometry_msgs", "geometry_msgs.msg", "builtin_interfaces",
-                 "builtin_interfaces.msg"):
+                 "builtin_interfaces.msg", "std_srvs", "std_srvs.srv"):
         mod(name)
     sys.modules["rclpy"].init = lambda *a, **k: None
     sys.modules["rclpy"].try_shutdown = lambda *a, **k: None
@@ -508,7 +508,7 @@ def test_bottle_too_close_backs_up_and_replans():
     plans = iter([SimpleNamespace(success=False, next_step="drive_base", base_translate=-0.10, message="too close"),
                   SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
     c.plan = lambda s: next(plans)
-    io.reacquire = lambda target: st
+    io.reacquire = lambda target, **k: st
     io.to_odom = lambda s: (0.05, -0.2, 0.04)
     plan, st2, why = io.reach_plan(st)
     assert plan is not None and plan.next_step == "reach"
@@ -524,7 +524,7 @@ def test_bottle_just_out_of_reach_drives_up_and_replans():
     plans = iter([SimpleNamespace(success=False, next_step="drive_base", base_translate=0.12, message="out of reach"),
                   SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
     c.plan = lambda s: next(plans)
-    io.reacquire = lambda target: st
+    io.reacquire = lambda target, **k: st
     io.to_odom = lambda s: (0.9, 0.1, 0.75)
     plan, _, _ = io.reach_plan(st)
     assert plan is not None
@@ -583,7 +583,7 @@ def test_too_close_backs_up_even_when_the_planner_calls_it_a_success():
     plans = iter([SimpleNamespace(success=True, next_step="drive_base", base_translate=-0.12, message="too close"),
                   SimpleNamespace(success=True, next_step="reach", base_translate=0.0, message="reach")])
     c.plan = lambda s: next(plans)
-    io.reacquire = lambda target: st
+    io.reacquire = lambda target, **k: st
     io.to_odom = lambda s: (0.05, -0.2, 0.02)
     plan, _, _ = io.reach_plan(st)
     assert plan is not None
@@ -638,3 +638,70 @@ def test_arm_stuck_on_the_table_lifts_then_pulls_in():
     tm.move = move
     io.clear_view()
     assert tm.moves[0][1] == {"joint_lift": pytest.approx(0.73)} and tm.moves[1][1] == {"wrist_extension": 0.0}
+
+
+# ---------- SAM 3 masks (Dec 11) ----------
+def _bin_with_bottle_in_front():
+    """A 30 cm bin 1.35-1.65 m ahead and a bottle standing just IN FRONT of it (1.25 m), overlapping its box."""
+    io, c, _ = make_io()
+    rng = np.random.default_rng(1)
+    n = 30000
+    wall = np.column_stack([np.full(n, 1.35), rng.uniform(-0.15, 0.15, n), rng.uniform(0, 0.25, n)])
+    back = np.column_stack([np.full(n, 1.65), rng.uniform(-0.15, 0.15, n), rng.uniform(0.15, 0.25, n)])
+    d_bin, box_bin = render(np.vstack([wall, back]), c.T_base_cam)
+    d_bot, box_bot = render(cylinder((1.25, 0.0, 0.12)), c.T_base_cam)      # on a little stand, in front of the wall
+    depth = np.where((d_bot > 0) & ((d_bin == 0) | (d_bot < d_bin)), d_bot, d_bin).astype(np.float32)
+    lab = np.zeros(depth.shape, np.uint8)
+    lab[(d_bin > 0)] = 1                                                      # detection 0 = the bin
+    lab[(d_bot > 0)] = 2                                                      # detection 1 = the bottle, painted on top
+    msg = frame_msg([det("bin", box_bin), det("pill_bottle", box_bot)])
+    msg.header.stamp = SimpleNamespace(sec=1, nanosec=2)
+    return io, msg, depth, lab
+
+
+def test_sam3_masks_keep_the_bin_front_wall_off_a_bottle_in_front_of_it():
+    io, msg, depth, lab = _bin_with_bottle_in_front()
+    boxes = {k: x for k, _b, _o, x in io.locate(msg, depth_msg(depth), SimpleNamespace(k=K))}
+    io._labels = ((1, 2), lab)                                               # the masks for this frame
+    masked = io.locate(msg, depth_msg(depth), SimpleNamespace(k=K))
+    m = {k: (xyz, x) for k, xyz, _o, x in masked}
+    assert m["bottle"][1]["in_bin"] is False                                 # in FRONT of the bin, not in it
+    assert m["bin"][0][0] > 1.40                                             # bin center from the bin's own wall
+    assert "bin" in boxes
+
+
+def test_masks_from_another_frame_are_never_used():
+    io, msg, depth, lab = _bin_with_bottle_in_front()
+    io._labels = ((9, 9), np.ones_like(lab))                                 # stale masks (another frame)
+    assert io.locate(msg, depth_msg(depth), SimpleNamespace(k=K))            # falls back to the boxes, no crash
+
+
+def test_masks_are_asked_for_only_when_a_bottle_overlaps_the_bin():
+    io, msg, depth, lab = _bin_with_bottle_in_front()
+    assert io._want_masks(msg, None)                                         # bottle box overlaps the bin box
+    alone = frame_msg([det("pill_bottle", (10, 10, 30, 40))])
+    assert not io._want_masks(alone, None) and not io._want_masks(alone, True)   # no bin: never
+    assert not io._want_masks(msg, False)
+    io.s["sam3"] = "off"
+    assert not io._want_masks(msg, True)
+
+
+def test_sam3_not_running_falls_back_to_boxes_and_stops_asking():
+    io, msg, depth, lab = _bin_with_bottle_in_front()
+    calls = []
+    io.c._ensure = lambda k, w=0.0: None
+    io.c.sam3_mask = lambda t=30.0: (calls.append(1), (False, "sam3_masker isn't running"))[1]
+    io.c.msgs["detections"] = msg
+    det_back, _d, _i = io.frame(settle=False, masks=True)
+    assert det_back is msg and calls == [1]
+    io.frame(settle=False, masks=True)
+    assert calls == [1]                                                      # doesn't ask again for a minute
+
+
+def test_label_image_bins_never_include_the_bottles():
+    from pill_bottle_nodes.sam3_masker import label_image
+    binm = np.zeros((40, 40), bool); binm[5:35, 5:35] = True
+    bot = np.zeros((40, 40), bool); bot[20:30, 15:20] = True                 # a bottle inside / in front of it
+    lab = label_image([bot, binm], ["pill_bottle", "bin"], (40, 40), grow_px=1)
+    assert (lab[20:30, 15:20] == 1).all()                                    # bottle (detection 0) wins its pixels
+    assert not ((lab == 2) & bot).any()                                      # the bin's pixels have no bottle in them

@@ -49,7 +49,7 @@ def test_upright_normal_grab_knocked_over_drop_claw():
     # lying with its axis along the arm line after the turn (bottle straight out to the side: axis along base y)
     down = summarize_plan(seq((0.0, -0.55, 0.02), "lying", 0.0, math.pi / 2),
                           {"orientation": "lying", "surface_z": 0.0})
-    assert down["ok"] and down["grab"] == "drop_claw" and "drop" in down["text"]
+    assert down["ok"] and down["grab"] == "cap" and "cap" in down["text"]   # floor: by the cap (Dec 10)
     assert down["floor"] and "No backing up" in down["text"]
 
 
@@ -649,4 +649,31 @@ def test_results_numbers_and_report(tmp_path, monkeypatch):
     assert "Passes: 1  Fails: 1" in text and "Success Rate of 2 Runs: 1/2 (50%)" in text
     assert "Pill Bottle Spotting Accuracy: 3/4 (75%)" in text
     assert "Knocked Over: 0/1 (0%)" in text and "Up Right: 3/3 (100%)" in text
-    assert "Hit Table: 1" in text and "# of Original Plan Working: 2" in text and "# of Replans Success: 1" in text
+    assert "NOT counted as a fail): 1" in text and "# of Original Plan Working: 2" in text and "# of Replans Success: 1" in text
+
+
+def _bin_bottle_room():
+    # Dec 10: a bottle already sitting in the bin was counted as one of the bottles to get, so the robot thought it
+    # was done (and once merged it with a bottle next to the bin). 2 bottles out, 1 extra already in the bin.
+    io = FakeIO([(0.8, 0.0, 0.05), (0.0, -1.0, 0.3), (-0.87, -0.5, 0.05)], bin_xyz=(0.0, -1.0, 0.3))
+    io.in_bin = 1
+    return io
+
+
+def test_demo_bottle_already_in_the_bin_never_stops_the_search():
+    io = _bin_bottle_room()
+    lines = []
+    d = Demo(io, 2, 1, {"user_inside": 0}, say=lines.append)
+    d.hunt()
+    d.final_check()
+    assert sorted(io.picked) == ["b0", "b2"]                 # both bottles OUTSIDE the bin, not the one in it
+    assert len(d.bottles(("in_bin",))) == 2 and d.outcome() == "SUCCESS"
+
+
+def test_demo_success_even_if_the_bin_count_is_low():
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05)])
+    d = Demo(io, 2, 1, {"user_inside": 0}, say=lambda t: None)
+    d.hunt()
+    io.in_bin = 1                                            # two stacked in the bin look like one
+    d.final_check()
+    assert d.outcome() == "SUCCESS"

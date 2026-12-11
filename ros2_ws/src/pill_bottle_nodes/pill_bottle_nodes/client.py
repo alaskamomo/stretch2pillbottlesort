@@ -41,8 +41,10 @@ class PillClient(Node):
                         "claw_image": (Image, topics.CLAW_IMAGE),
                         "head_debug": (Image, "/pill_bottle/debug_image"),
                         "head_color": (Image, topics.HEAD_COLOR),
-                        "depth": (Image, topics.HEAD_DEPTH)}
-        self._lazy = {"claw_image", "head_debug", "head_color", "depth"}
+                        "depth": (Image, topics.HEAD_DEPTH),
+                        "masks": (Image, "/pill_bottle/masks"),           # sam3_masker (laptop), on request
+                        "masked_detections": (Detections, "/pill_bottle/masked_detections")}
+        self._lazy = {"claw_image", "head_debug", "head_color", "depth", "masks", "masked_detections"}
         self._subscribed = set()
         self._sub_lock = threading.Lock()
         for key in self._topics:
@@ -51,6 +53,8 @@ class PillClient(Node):
                 self._subscribe(key)
         self.move_cli = self.create_client(MoveJoints, "/pill_bottle/move_joints")
         self.plan_cli = self.create_client(PlanGrasp, "/pill_bottle/plan_grasp")
+        from std_srvs.srv import Trigger
+        self.sam3_cli = self.create_client(Trigger, "/pill_bottle/sam3_mask")
         self._actions = {}
         # 4 threads: an action server can block in a long goal while topics, service replies and cancel requests
         # are still handled
@@ -116,6 +120,16 @@ class PillClient(Node):
         return self.joints.get("joint_gripper_finger_left"), self.efforts.get("joint_gripper_finger_left")
 
     # ---- services ----
+    def sam3_mask(self, timeout_s=30.0):
+        """Ask sam3_masker to mask the latest detection frame. -> (ok, message). Fast 'no' if it isn't running."""
+        from std_srvs.srv import Trigger
+        if not self.sam3_cli.wait_for_service(timeout_sec=0.5):
+            return False, "sam3_masker isn't running"
+        res = wait_future(self.sam3_cli.call_async(Trigger.Request()), timeout_s)
+        if res is None:
+            return False, f"sam3_masker took longer than {timeout_s:.0f} s"
+        return res.success, res.message
+
     def move(self, **joints):
         """move(joint_lift=0.6, wrist_extension=0.1) -> (ok, message)"""
         if not self.move_cli.wait_for_service(timeout_sec=3.0):

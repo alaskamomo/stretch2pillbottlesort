@@ -156,6 +156,7 @@ def _demo(tm, st, io, test_id, act):
     knocked = int(ask_line("How many of the bottles OUT of the bin are knocked over? (for the results)", "0") or 0)
     opts = {}
     if act:                              # T1b / demo
+        opts["user_inside"] = inside     # bottles already in the bin: never counted toward the ones to go get
         opts["check_floor"] = yes("Check the floor?", True)
         opts["knocked_over"] = yes("Look for knocked-over bottles?", True)
     if act and not tm.p["confirm"] and not yes("The arm and the base (turning only) will move on their own. Area "

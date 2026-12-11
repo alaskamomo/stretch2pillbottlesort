@@ -46,7 +46,12 @@ def pct(a, b):
 def report(test_id, runs):
     s = lambda k: sum(int(m.get(k, 0) or 0) for _, m in runs)
     n = len(runs)
-    passes = sum(1 for o, _ in runs if o == "SUCCESS")
+    # demo: every bottle dropped in the bin = a pass, even if the head camera's bin count came out low (stacked
+    # bottles) or it bumped the table (Dec 10). This also fixes runs logged as MISS for that reason.
+    def binned_all(m):                    # every bottle that was OUT got dropped in (in-bin ones don't count)
+        want = int(m.get("bottles_expected", m.get("expected_bottles", 0)) or 0) - int(m.get("in_bin_expected", 0) or 0)
+        return want > 0 and int(m.get("in_bin", 0) or 0) >= want
+    passes = sum(1 for o, m in runs if o == "SUCCESS" or (test_id == "DEMO" and binned_all(m)))
     seen = sum(min(int(m["seen_bottles"]), int(m["expected_bottles"])) for _, m in runs)
     bin_ok = sum(1 for _, m in runs if int(m["bin_seen_n"]) == min(int(m["expected_bins"]), 1))
     with_bin = [m for _, m in runs if int(m["expected_bins"])]
@@ -71,8 +76,9 @@ def report(test_id, runs):
     if test_id == "DEMO":
         lines += [
             "",
+            f"Table bumps (it backed off and kept going; NOT counted as a fail): {s('hits')}",
+            "",
             "Errors (why it failed):",
-            f"  Hit Table: {s('hits')}",
             f"  Lost Pill Bottle Too Many Times: {s('lost')}",
             f"  Grip (Issues w/Confidence): {s('grip_fail')}",
             "",

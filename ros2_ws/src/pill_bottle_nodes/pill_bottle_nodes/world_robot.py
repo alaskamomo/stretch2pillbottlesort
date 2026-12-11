@@ -13,8 +13,8 @@ import time
 import cv2
 import numpy as np
 
-from .common import depth_to_meters
-from .geometry import (PLANNER_SETTINGS, box_points, classify_bottle, surface_strip_points, grasp_center_at_yaw0, look_at,
+from .common import depth_to_meters, image_to_numpy
+from .geometry import (PLANNER_SETTINGS, box_points, mask_points, classify_bottle, surface_strip_points, grasp_center_at_yaw0, look_at,
                        transform_points, wrap)
 from .world import bin_from_points, plan_drop, pose_from_matrix, scan_clusters, scan_points, to_robot
 
@@ -46,6 +46,21 @@ ROBOT_WORLD_SETTINGS = {
                                    # none = never. A bottle it can't reach is reported, not driven to.
                                    # robot.launch.py base_moves:=rotate sets this on grasp_server AND grasp_planner
     "verify_pick": True,
+    # SAM 3 masks (Dec 11), from sam3_masker on the laptop. Only where the YOLO box is the problem: the bin is in view
+    # AND a bottle's box overlaps it, before a drop, and when counting the bin. "off" = YOLO boxes only;
+    # "always" = every look (slow: ~2 s a look on a GPU). Not running -> YOLO boxes, nothing breaks.
+    "sam3": "auto",
+    "sam3_timeout_s": 30.0,
+    # Grab check (Dec 10): after each grab, claw up and in, turn the base SLIGHTLY away from the table, look at the
+    # claw. The bottle's old spot on the table is ignored (a bottle still sitting there never counts as held).
+    "check_turn_deg": 30.0,
+    "claw_moved_m": 0.10,          # a bottle the camera sees in the claw must be this far from where it was sitting
+    "claw_not_bin_m": 0.20,        # a "bin" detected this close to the claw is the claw holding a bottle: ignored
+    # FLOOR bottles (Dec 10): before looking for one to grab it, turn the base to face it (the arm side is then out of
+    # the picture) and back up if it's too close for the head camera to see/measure.
+    "floor_below_m": 0.30,         # a bottle lower than this is on the floor
+    "floor_see_min_m": 0.60,       # the head camera can't see/measure the floor closer than this (base center)
+    "floor_face_rad": 0.35,        # floor bottle more than this off straight ahead: turn the base to face it
     "drop_clearance_m": 0.08,      # bottle bottom this far above the bin rim when it lets go
     "bin_depth_offset_m": 0.10,    # bin center = its NEAR wall + this (half the bin's short side; measure yours)
     "bin_inside_m": 0.12,
@@ -75,6 +90,8 @@ class RosIO:
         self.s = dict(ROBOT_WORLD_SETTINGS, **(s or {}))
         self.path = []                 # odom (x, y) after every base move, for the map picture
         self.avoid = []                # odom (x, y) of the OTHER bottles while picking one: never grab those instead
+        self._labels = None            # (detection-frame stamp, uint8 label image) from sam3_masker
+        self._sam3_off_until = 0.0     # sam3_masker not running: don't ask again until then
 
     def say(self, text):
         self.tm.say(text)
@@ -130,15 +147,56 @@ class RosIO:
         pan, tilt = look_at(self.c.position("link_head_tilt"), xyz_base)
         self.head(pan, tilt)
 
-    def frame(self, settle=True):
-        """Fresh detections + the latest depth and camera info."""
+    def frame(self, settle=True, masks=None):
+        """Fresh detections + the latest depth and camera info.
+        masks: None = SAM 3 masks only if a bottle's box overlaps the bin's (setting sam3 "auto"), True = whenever the
+        bin is in view (drop, bin count), False = never. locate() uses them for that frame automatically."""
         if settle:
             time.sleep(self.s["look_settle_s"])
         t = time.time()
         det = self.c.wait_for("detections", 3.0, newer_than=t)
         depth = self.c.latest("depth")
         info = self.c.latest("camera_info")
+        if det is not None and self._want_masks(det, masks):
+            got = self._get_masks()
+            if got is not None:
+                det = got
         return det, depth, info
+
+    def _want_masks(self, det, masks):
+        mode = str(self._param("sam3")).lower()
+        if mode == "off" or masks is False or time.time() < self._sam3_off_until:
+            return False
+        if mode == "always":
+            return len(det.detections) > 0
+        bins = [d for d in det.detections if d.name == self.s["bin_class"] and d.confidence >= self.s["det_conf"]]
+        if not bins:
+            return False
+        if masks:
+            return True
+        overlap = lambda a, b: min(a.x_max, b.x_max) > max(a.x_min, b.x_min) and min(a.y_max, b.y_max) > max(a.y_min, b.y_min)
+        return any(overlap(d, b) for d in det.detections if d.name == self.s["bottle_class"] for b in bins)
+
+    def _get_masks(self):
+        """Ask sam3_masker for masks; returns the detection frame it masked (its boxes) or None (use YOLO boxes)."""
+        t = time.time()
+        for k in ("masks", "masked_detections"):
+            self.c._ensure(k, 0.0)                 # subscribe BEFORE asking, so the answer isn't missed
+        ok, msg = self.c.sam3_mask(float(self._param("sam3_timeout_s")))
+        if not ok:
+            if "isn't running" in msg:
+                self._sam3_off_until = time.time() + 60.0
+            self.say(f"   (SAM 3 masks not used: {msg}; using the YOLO boxes)")
+            return None
+        lab = self.c.wait_for("masks", 3.0, newer_than=t)
+        mdet = self.c.wait_for("masked_detections", 0.5, newer_than=t)
+        if lab is None or mdet is None or (lab.header.stamp.sec, lab.header.stamp.nanosec) != \
+                (mdet.header.stamp.sec, mdet.header.stamp.nanosec):
+            self.say("   (SAM 3 masks didn't arrive; using the YOLO boxes)")
+            return None
+        self._labels = ((lab.header.stamp.sec, lab.header.stamp.nanosec), image_to_numpy(lab))
+        self.say(f"   SAM 3: {msg}")
+        return mdet
 
     def locate(self, det, depth_msg, info, kinds=("bottle", "bin"), min_range=None, conf=None):
         """[(kind, xyz_base, xyz_odom, extra)] for every bottle/bin box with enough depth points."""
@@ -153,16 +211,34 @@ class RosIO:
         T_odom_base = self.c.matrix("odom", "base_link", det.header.stamp)
         cam_xy = (T_base_cam[0][3], T_base_cam[1][3])
         names = {self.s["bottle_class"]: "bottle", self.s["bin_class"]: "bin"}
+        lab = None
+        if self._labels is not None and self._labels[0] == (det.header.stamp.sec, det.header.stamp.nanosec) \
+                and self._labels[1].shape == depth.shape:
+            lab = self._labels[1]
+
+        def pts_for(j, d, band):
+            """SAM 3 mask pixels for detection j if this frame was masked (the bin's mask has the bottles cut out),
+            else the YOLO box."""
+            if lab is not None:
+                m = lab == (j + 1)
+                if m.sum() >= 50:
+                    return mask_points(depth, m, K, band=band)
+            return box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=band)
+
         bins = []                                  # (box, distance from the camera to the bin's front wall)
-        for d in det.detections:
+        for j, d in enumerate(det.detections):
             if d.name == self.s["bin_class"] and d.confidence >= self.s["det_conf"]:
-                bp = box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=0.30)
+                bp = pts_for(j, d, 0.30)
                 if len(bp) >= self.s["min_points"]:
                     bp = _tp(T_base_cam, bp)
                     wall = min(math.hypot(q[0] - cam_xy[0], q[1] - cam_xy[1]) for q in bp)
                     bins.append(((d.x_min, d.y_min, d.x_max, d.y_max), wall))
+        try:                                       # where the claw is (base_link): a "bin" there is the claw + bottle
+            grip = tuple(self.c.position("link_grasp_center"))[:3]
+        except Exception:
+            grip = None
         out = []
-        for d in det.detections:
+        for j, d in enumerate(det.detections):
             kind = names.get(d.name)
             need = self.s["det_conf"] if conf is None else conf
             if kind == "bottle":                  # knocked-over bottles score lower than upright ones (Dec 9: ignored)
@@ -170,7 +246,7 @@ class RosIO:
             if kind not in kinds or d.confidence < need:
                 continue
             band = 0.06 if kind == "bottle" else 0.30
-            pts = box_points(depth, (d.x_min, d.y_min, d.x_max, d.y_max), K, band=band)
+            pts = pts_for(j, d, band)
             if len(pts) < self.s["min_points"]:
                 continue
             near = float(np.median(pts[:, 2]))                     # camera depth of the object (before _tp)
@@ -200,6 +276,8 @@ class RosIO:
                                       for box, wall in bins)
             else:
                 xyz, rim = bin_from_points(pts, cam_xy, self.s["bin_depth_offset_m"])
+                if grip is not None and math.dist(xyz, grip) < self.s["claw_not_bin_m"]:
+                    continue     # Dec 10: the bottle held in the claw was boxed as a "bin": that's not the bin
                 extra.update(rim_z=round(rim, 3))
             dist = math.hypot(xyz[0], xyz[1])
             if dist < (self.s["min_range_m"] if min_range is None else min_range) or dist > self.s["max_see_m"]:
@@ -217,7 +295,36 @@ class RosIO:
             pass
         return self.s.get(k, ROBOT_WORLD_SETTINGS[k])
 
-    def bottle_in_claw(self, frames=6, near_m=0.12):
+    def check_in_claw_away(self, origin_odom=None):
+        """Dec 10: 'holding it' when it wasn't - the head camera saw the bottle still ON THE TABLE right under the
+        claw. So: arm in, turn the base AWAY from the table, then look at the claw. Nothing behind it but the room.
+        Returns True if a bottle is in the claw. Leaves the base turned; turn_back() undoes the turn."""
+        self._yaw_before_check = self.pose()[2]
+        lift = self.c.joints.get("joint_lift", 0.8)
+        self.tm.move("lift well above the table (clear of the bin and other bottles)", joint_lift=min(lift + 0.15, self.p.get("lift_max", 1.05)))
+        self.tm.move("arm in", wrist_extension=0.0)
+        if abs(self.s["check_turn_deg"]) > 1.0:
+            self.tm.move(f"turn {self.s['check_turn_deg']:.0f} deg away from the table to check the claw",
+                         rotate_mobile_base=wrap(math.radians(self.s["check_turn_deg"])))
+            self._mark()
+        seen = self.bottle_in_claw(not_at=origin_odom)
+        self.say("   claw check (turned slightly away, the bottle's old spot ignored): "
+                 + ("bottle IN the claw" if seen else "NO bottle in the claw"))
+        return seen
+
+    def turn_back(self):
+        y0 = getattr(self, "_yaw_before_check", None)
+        if y0 is None:
+            return
+        d = wrap(y0 - self.pose()[2])
+        self._yaw_before_check = None
+        if abs(d) < 0.03:                         # it didn't turn (check_turn_deg 0)
+            return
+        self.tm.move("arm in", wrist_extension=0.0)
+        self.tm.move("turn back toward the table", rotate_mobile_base=d)
+        self._mark()
+
+    def bottle_in_claw(self, frames=6, near_m=0.12, not_at=None):
         """Hold the claw up to the head camera and check a pill bottle is IN it (its depth points within near_m of
         the grasp center), not just somewhere in the picture. The one time the arm is meant to be in view."""
         p = self.tm.p
@@ -228,7 +335,9 @@ class RosIO:
         grip = self.c.position("link_grasp_center")
         for _ in range(frames):
             det, depth, info = self.frame()
-            for _kind, xyz, _o, _e in self.locate(det, depth, info, kinds=("bottle",), min_range=0.0):
+            for _kind, xyz, odom, _e in self.locate(det, depth, info, kinds=("bottle",), min_range=0.0):
+                if not_at is not None and math.hypot(odom[0] - not_at[0], odom[1] - not_at[1]) < self.s["claw_moved_m"]:
+                    continue                      # that's the bottle still sitting where it was, not one in the claw
                 if grip is not None and math.dist(xyz, tuple(grip)[:3]) <= near_m:
                     return True
         return False
@@ -291,10 +400,42 @@ class RosIO:
             pass
 
     # ---------- picking ----------
-    def reacquire(self, target_odom, pans=(0.0, 0.3, -0.3)):
+    def see_floor_spot(self, target_odom):
+        """A bottle on the floor: face it with the base (the arm is then out of the camera's view) and back up if
+        it's too close for the head camera. Turning and backing up only (never drives toward anything)."""
+        if target_odom[2] >= self.s["floor_below_m"]:
+            return
+        rel = to_robot(self.pose(), target_odom[:2])
+        r, ang = math.hypot(*rel), math.atan2(rel[1], rel[0])
+        back = self.s["floor_see_min_m"] - r + 0.05
+        if back > 0.0:
+            left = self.s["drive_up_max_m"] - getattr(self, "_driven", 0.0)
+            back = min(back, max(left, 0.0))
+        if abs(ang) > self.s["floor_face_rad"] or back > 0.02:
+            self.say(f"   it's on the floor {r:.2f} m away: turning to face it" + (f" and backing up {back:.2f} m"
+                                                                                  " so the head camera can see it"
+                                                                                  if back > 0.02 else ""))
+            self.rotate(ang)
+            if back > 0.02:
+                self.translate(-back)
+                self._driven = getattr(self, "_driven", 0.0) + back
+
+    def remembered_state(self, target_odom, st_old, yaw_old):
+        """The bottle where it was last seen (odom), as a BottleState from where the base is NOW. Used when it can't
+        be seen again right after a base move (Dec 10: lost a floor bottle right next to it)."""
+        pose = self.pose()
+        rel = to_robot(pose, target_odom[:2])
+        extra = {"orientation": st_old.orientation, "tilt_deg": st_old.axis_tilt_deg,
+                 "axis_yaw": wrap(st_old.axis_yaw + yaw_old - pose[2]), "surface_z": st_old.surface_z,
+                 "confidence": st_old.confidence, "num_points": st_old.num_points}
+        return make_state((rel[0], rel[1], st_old.position.z), extra)
+
+    def reacquire(self, target_odom, pans=(0.0, 0.3, -0.3), face=True):
         """Look at where the bottle should be; return a BottleState (base_link) for the bottle nearest that spot,
         or None. Uses every bottle box in view (the localizer only publishes the most confident one, which may
         be a different bottle when several are out)."""
+        if face:                                   # not mid-plan: the planner just turned the arm toward it
+            self.see_floor_spot(target_odom)
         pose = self.pose()
         rel = to_robot(pose, target_odom[:2])
         for dp in pans:
@@ -360,11 +501,10 @@ class RosIO:
             self.say(f"   plan [{plan.next_step}]: {plan.message}")
             if (base_mode(self.s) == "rotate" and plan.next_step == "drive_base"
                     and abs(plan.base_translate) > 0.01):    # too far: drive up; too close (floor): back up
+                yaw_old = self.pose()[2]
                 if not self.drive_up((st.position.x, st.position.y), plan.base_translate, "the bottle"):
                     return None, st, plan.message
-                st = self.reacquire(target)
-                if st is None:
-                    return None, None, "lost the bottle after driving up to it"
+                st = self._again(target, st, yaw_old)
                 target = self.to_odom(st)
                 continue
             if not plan.success:
@@ -375,15 +515,23 @@ class RosIO:
             if mode == "none" or (mode == "rotate" and plan.next_step != "rotate_base"):
                 return None, st, (f"needs a base move ({plan.next_step}) and base moves are "
                                   f"{'off' if mode == 'none' else 'turn-only'}: put the bottle within the arm's reach")
+            yaw_old = self.pose()[2]
             if plan.next_step == "rotate_base":
                 self.rotate(plan.base_rotate)
             else:
                 self.translate(plan.base_translate)
-            st = self.reacquire(target)
-            if st is None:
-                return None, None, "lost the bottle after moving the base"
+            st = self._again(target, st, yaw_old)
             target = self.to_odom(st)
         return None, st, "too many base moves"
+
+    def _again(self, target, st_old, yaw_old):
+        """Look again after a base move. Not seen (too close, the arm in the way...)? Keep going from where it WAS:
+        the base only moved a known amount, so it's still there. Never 'lost' just because the robot moved."""
+        st = self.reacquire(target, face=False)
+        if st is not None:
+            return st
+        self.say("   can't see it from here; using where I last saw it")
+        return self.remembered_state(target, st_old, yaw_old)
 
     def pick(self, item):
         """Same as grasp_server's PickBottle (grasp_skill.pick), in this process."""
@@ -402,7 +550,7 @@ class RosIO:
         pose = self.pose()
         rel = to_robot(pose, bin_odom[:2])
         self.look_at_base((rel[0], rel[1], 0.2))
-        det, depth, info = self.frame()
+        det, depth, info = self.frame(masks=True)          # SAM 3: the bin's own pixels, before a drop
         seen = [x for x in self.locate(det, depth, info, kinds=("bin",))
                 if math.hypot(x[1][0] - rel[0], x[1][1] - rel[1]) < 0.5]
         if seen:
@@ -496,7 +644,7 @@ class RosIO:
         r = self.s.get("bin_inside_m", 0.12)
         best = None
         for _ in range(5):
-            det, depth, info = self.frame(settle=False)
+            det, depth, info = self.frame(settle=False, masks=(_ == 0))   # SAM 3 on the first of the 5 looks
             if det is None:
                 continue
             bins = [d for d in det.detections if d.name == self.s["bin_class"]]

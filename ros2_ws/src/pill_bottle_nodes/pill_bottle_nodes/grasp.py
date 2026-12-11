@@ -6,7 +6,7 @@ import time
 # Defaults; task_manager and test_grasp expose each as a ROS parameter.
 GRASP_SETTINGS = {
     "gripper_open": 0.10,         # aperture (m) while approaching: wide, so the middle of the claw clears the bottle
-    "gripper_squeeze": -0.01,     # aperture target when closing; below 0 squeezes harder on the bottle
+    "gripper_squeeze": -0.03,     # aperture target when closing; below 0 squeezes harder (Dec 10: -0.01 too loose)
     # Stretch's fingers are flexible: the finger POSITION is the same empty or holding (test_gripper showed -0.028
     # both times). Only the motor EFFORT tells them apart (about -0.1 empty, -6.6 on the bottle).
     "grip_effort_min": 3.0,       # |effort| at or above this after closing = holding something (test_gripper prints it)
@@ -21,23 +21,54 @@ GRASP_SETTINGS = {
     "max_refine": 0.03,           # largest base correction from the claw camera (m)
     "arm_max": 0.50,
     "lift_max": 1.05,
+    # Dec 10: reaching out OVER the bottle it went too far (the bottle ended up deep in the claw / under the camera
+    # mount). Stop this much short of the planned reach before coming down and closing.
+    # Change live: ros2 param set /grasp_server overhead_pullback_m 0.05
+    "overhead_pullback_m": 0.02,  # stop this much short of the planned reach: Dec 10 photo, the bottle ended up
+                                  # against the palm. Bottle against the palm: raise it; on the finger pads: lower it
+    "approach_gap_m": 0.05,       # normal grab: come down with the fingertips this far in front of the bottle's center
+    "approach_step_m": 0.02,      # ...then slide in this much at a time (slowly)
 }
 
 OUT = os.path.expanduser("~/pill_tests")
 
 
+def grab_reach(plan, s):
+    """How far the arm reaches for the grab: the plan, pulled back a little (overhead_pullback_m), never past arm_max
+    and never less than the end caps reaching the bottle."""
+    depth = getattr(plan, "grasp_depth", 0.0)
+    pull = min(float(s.get("overhead_pullback_m", 0.0) or 0.0), max(depth, 0.0))
+    return max(0.0, min(plan.arm_grasp - pull, s["arm_max"]))
+
+
 def approach(c, plan, s, move, say, log):
-    """Bring the open claw to the bottle's grasp height, 10 cm short of it."""
+    """Upright bottle on a table (normal grab), Dec 10:
+         claw OPEN and tilted slightly down first, up at travel height -> reach out HIGH until the fingertips are a
+         few cm in front of the bottle (past the table edge) -> come down there (in front of it, never on top of it)
+         -> slide in SLOWLY until the bottle is in the MIDDLE of the claw (not the finger pads, not the palm).
+       Floor (cap grab) and knocked-over (drop the claw) bottles: reach out over the bottle, then straight down."""
     move("retract the arm", wrist_extension=0.0)
-    move("raise to travel height", joint_lift=plan.lift_clear)
+    move("raise above the table and the bottle", joint_lift=plan.lift_clear)
     pitch = getattr(plan, "wrist_pitch", 0.0)
     move("point the wrist out" + (f", tilt the claw down {abs(pitch) * 57.3:.0f} deg" if pitch else "")
          + " and open the claw", joint_wrist_yaw=plan.wrist_yaw, joint_wrist_pitch=pitch,
          gripper_aperture=s["gripper_open"])
     if plan.base_translate:
         move(f"line up the base ({plan.base_translate:+.3f} m)", translate_mobile_base=plan.base_translate)
-    move("extend to pregrasp", wrist_extension=plan.arm_pregrasp)
-    move("lower to grasp height", joint_lift=plan.lift)
+    final = grab_reach(plan, s)
+    if getattr(plan, "grab", "normal") != "normal":
+        move("reach out until the claw is over the bottle", wrist_extension=final)
+        move("come straight down onto the bottle", joint_lift=plan.lift)
+    else:
+        depth = getattr(plan, "grasp_depth", 0.0)
+        tips_at_bottle = plan.arm_grasp - depth                 # fingertips at the bottle's center
+        stop = max(0.0, min(tips_at_bottle - s["approach_gap_m"], final))   # fingertips just in front of it
+        move("reach out (high) until the open claw is just in front of the bottle", wrist_extension=stop)
+        move("come down in front of the bottle", joint_lift=plan.lift)
+        at, step = stop, max(0.005, s["approach_step_m"])
+        while at < final - 1e-4:
+            at = min(at + step, final)
+            move(f"slide in slowly ({at:.3f} m)", wrist_extension=at)
     log.update(plan_lift=plan.lift, plan_arm=plan.arm_grasp, plan_base=plan.base_translate,
                grasp_depth=getattr(plan, "grasp_depth", None), grab=getattr(plan, "grab", "normal"))
 
@@ -86,9 +117,9 @@ def close_and_check(c, plan, s, move, say, log, tag="", confirm=None):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if c.snapshot("claw_image", os.path.join(OUT, f"{stamp}{tag}_claw_before_close.jpg")):
         log["claw_image"] = f"{stamp}{tag}_claw_before_close.jpg"
-    arm = min(plan.arm_grasp, s["arm_max"])
+    arm = grab_reach(plan, s)
     depth = getattr(plan, "grasp_depth", 0.0)
-    move(f"reach in to {arm:.3f} m (bottle {depth * 100:.0f} cm past the end caps, mid-finger)", wrist_extension=arm)
+    move(f"claw at {arm:.3f} m (bottle {depth * 100:.0f} cm past the end caps)", wrist_extension=arm)  # already there
     move("close the claw", gripper_aperture=s["gripper_squeeze"])
     time.sleep(0.2)
     f_closed, e_closed, peak = None, None, None
@@ -156,7 +187,7 @@ def place(c, plan, s, move):
     move("raise to travel height", joint_lift=plan.lift_clear)
     if getattr(plan, "wrist_pitch", 0.0):
         move("tilt the claw down again", joint_wrist_pitch=plan.wrist_pitch)
-    move("reach back out", wrist_extension=min(plan.arm_grasp, s["arm_max"]))
+    move("reach back out", wrist_extension=grab_reach(plan, s))
     move("lower onto the surface", joint_lift=plan.lift + 0.01)
     move("open the claw", gripper_aperture=s["gripper_open"])
     move("retract the arm", wrist_extension=0.0)

@@ -424,7 +424,8 @@ def plan_drop(bin_xyz, rim_z, ext, lift, g0, p, drop_clearance=0.08):
     lift so the bottle (held held_height(p) up from its bottom) clears the rim, arm to the bin's center.
     Returns a PlanGrasp-style dict; lift_clear = travel height over the rim."""
     surface = rim_z + drop_clearance                  # the bottle's bottom ends up here
-    plan = plan_grasp(bin_xyz, "upright", surface, 0.0, ext, lift, g0, p)
+    # the bottle is held with the claw LEVEL over the bin (no grab tilt, never the floor cap grab)
+    plan = plan_grasp(bin_xyz, "upright", surface, 0.0, ext, lift, g0, dict(p, normal_pitch=0.0, floor_z=-1.0))
     if plan["success"] and plan["next_step"] == "reach":
         plan["arm_grasp"] = plan["arm_grasp"] - plan["grasp_depth"]      # bottle over the center, not past it
         plan["arm_pregrasp"] = 0.0

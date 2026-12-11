@@ -23,6 +23,7 @@ setup(
         "console_scripts": [
             "gripper_camera = pill_bottle_nodes.gripper_camera:main",
             "bottle_detector = pill_bottle_nodes.bottle_detector:main",
+            "sam3_masker = pill_bottle_nodes.sam3_masker:main",
             "bottle_localizer = pill_bottle_nodes.bottle_localizer:main",
             "gripper_vision = pill_bottle_nodes.gripper_vision:main",
             "grasp_planner = pill_bottle_nodes.grasp_planner:main",

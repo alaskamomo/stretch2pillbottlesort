@@ -1,3 +1,4 @@
+import pytest
 # Unit tests for grasp.close_and_check's outcome logic, with a fake robot (no ROS needed).
 # Effort values match what test_gripper measured on the robot: about -0.1 empty, -6.6 on the bottle.
 from types import SimpleNamespace
@@ -41,7 +42,7 @@ def test_missed_when_effort_stays_low():
 def test_held_when_effort_stays_high():
     out, _, moves = run([-6.6, -6.5, -6.4])
     assert out == "held"
-    assert moves[0] == {"wrist_extension": PLAN.arm_grasp}      # planner already added grasp_depth
+    assert moves[0] == {"wrist_extension": pytest.approx(min(PLAN.arm_grasp - S["overhead_pullback_m"], S["arm_max"]))}
     assert moves[1] == {"gripper_aperture": S["gripper_squeeze"]}
     assert moves[2] == {"joint_lift": PLAN.lift + S["lift_test"]}
 

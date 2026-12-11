@@ -26,6 +26,15 @@ def back_off(move, p, c):
                 raise
 
 
+def open_over_spot(c, plan, p, move):
+    """Open the claw ABOVE where the bottle was (travel height), then arm in: nothing ever falls on the floor."""
+    move("raise above the table and the bottle", joint_lift=plan.lift_clear)
+    move("reach back over its spot", wrist_extension=min(plan.arm_grasp, p.get("arm_max", 0.50)))
+    move("open the claw over its spot", gripper_aperture=p.get("gripper_open", 0.10))
+    move("arm in", wrist_extension=0.0)
+    move("level the wrist", joint_wrist_pitch=0.0)
+
+
 def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempts=0, hold_test_s=0.0):
     """item: {"id", "xyz" (odom)} to find it at a remembered spot, or {"id", "state": BottleState} to use a
     bottle that was just seen. Returns a RESULT-shaped dict."""
@@ -49,6 +58,7 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         if plan is None:
             return dict(out, status="missing" if st2 is None else "out_of_range", why=why, attempts_used=attempt)
         st = st2
+        st_odom = io.to_odom(st)
         log = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "grasp_server", "bottle": item.get("id", ""),
                "attempt": attempt + 1, "orientation": st.orientation,
                "settings": {k: p[k] for k in grasp.GRASP_SETTINGS if k in p}}
@@ -59,9 +69,32 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
             grasp.approach(c, plan, p, move, say, log)
             if p.get("use_gripper_refine", False) and str(p.get("base_moves", "all")) == "all":
                 grasp.refine(c, p, move, say, log)    # claw camera only when asked for (it nudges the base)
+            away = hasattr(io, "check_in_claw_away") and p.get("check_away", True)
+            # Dec 10: the head camera check AT the table saw the bottle still on the table and said "held". With
+            # the away check, the grip test here only uses the motor effort; the camera decides once turned away.
             outcome = grasp.close_and_check(c, plan, p, move, say, log,
                                             tag=f"_{item.get('id', 'bottle')}_try{attempt + 1}",
-                                            confirm=getattr(io, "bottle_in_claw", None))
+                                            confirm=None if away else getattr(io, "bottle_in_claw", None))
+            # EVERY grab is checked (Dec 10): claw up, arm in, turn the base slightly away from the table, look at
+            # the claw (the bottle's old spot is ignored, so a bottle still sitting there never counts).
+            #   seen     -> held, on to the bin
+            #   not seen -> turn back and SET THE CLAW DOWN where the bottle was before opening it (so if it was
+            #               holding it after all, the bottle goes back to its spot, never onto the floor), try again
+            if away and outcome != "hit":
+                strong = outcome in ("held", "slipping")
+                if io.check_in_claw_away(st_odom):
+                    say("   -> HELD: the head camera sees it in the claw")
+                    log["camera_confirmed"] = True
+                    outcome = "held"
+                else:
+                    say("   -> NOT in the claw" + (" (the grip felt firm, so it's set back down where it was first)"
+                                                   if strong else "") + "; trying again")
+                    io.turn_back()
+                    if strong:
+                        grasp.place(c, plan, p, move)    # back over the spot, down, open, arm in, up
+                    else:                                # the bottle is probably still on the table: don't come
+                        open_over_spot(c, plan, p, move) # down on it, just open above its spot
+                    outcome = "not_in_claw"
         except Exception as e:
             if "cancel" in str(e).lower():
                 raise                             # stopped at your request: really stop
@@ -77,10 +110,10 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
         out.update(outcome=outcome, attempts_used=attempt + 1)
         if outcome in ("held", "slipping"):
             break
-        if outcome != "hit":
+        if outcome not in ("hit", "not_in_claw"):     # (not_in_claw: already set down and opened)
             grasp.release(c, plan, p, move)
         before = st.orientation
-        st = io.reacquire(io.to_odom(st))
+        st = io.reacquire(st_odom)
         if st is None:
             return dict(out, status="missing", why="lost it after a missed grab")
         if (st.orientation == "upright") != (before == "upright"):
@@ -90,7 +123,7 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
     else:
         return dict(out, status="missed", why=f"{n} grabs missed")
 
-    out["xyz"] = io.to_odom(st)
+    out["xyz"] = st_odom                              # where it was picked up (the base may have turned since)
     current = {"plan": plan}
 
     def put_back():

@@ -437,8 +437,9 @@ def test_turn_only_drop_drives_up_to_a_bin_just_out_of_reach_and_replans():
     assert io.drop(bin_item)
     labels = [m[0] for m in tm.moves]
     drives = [m for m in tm.moves if "translate_mobile_base" in m[1]]
-    assert len(drives) == 1 and 0.0 < drives[0][1]["translate_mobile_base"] <= 0.40
-    assert labels.index(drives[0][0]) < labels.index("reach over the bin") < labels.index("let go")
+    # Dec 11: just out of reach -> it INCHES up in small steps (bin kept in view), then drops
+    assert len(drives) >= 1 and all(0.0 < d[1]["translate_mobile_base"] <= 0.09 for d in drives)
+    assert labels.index(drives[-1][0]) < labels.index("reach over the bin") < labels.index("let go")
 
 
 def test_turn_only_drop_gives_up_when_the_bin_is_far():
@@ -705,3 +706,13 @@ def test_label_image_bins_never_include_the_bottles():
     lab = label_image([bot, binm], ["pill_bottle", "bin"], (40, 40), grow_px=1)
     assert (lab[20:30, 15:20] == 1).all()                                    # bottle (detection 0) wins its pixels
     assert not ((lab == 2) & bot).any()                                      # the bin's pixels have no bottle in them
+
+
+def test_drop_far_bin_stops_short_then_inches_closer():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None
+    assert io.drop({"id": "bin", "xyz": (0.0, -1.5, 0.0), "rim_z": 0.30})       # ~0.7 m beyond the arm
+    drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
+    assert drives[0] > 0.3 and all(d <= 0.09 for d in drives[1:]) and len(drives) >= 2   # big step short, then inch

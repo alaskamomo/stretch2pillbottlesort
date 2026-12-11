@@ -677,3 +677,15 @@ def test_demo_success_even_if_the_bin_count_is_low():
     io.in_bin = 1                                            # two stacked in the bin look like one
     d.final_check()
     assert d.outcome() == "SUCCESS"
+
+
+def test_demo_never_looks_down_into_the_bin():
+    # Dec 11: looking down into the bin was unreliable; the demo uses your answer and counts its own drops
+    io = FakeIO([(0.8, 0.0, 0.05), (0.4, -0.6, 0.05)])
+    calls = []
+    real = io.count_in_bin
+    io.count_in_bin = lambda b: (calls.append(1), real(b))[1]
+    d = Demo(io, 2, 1, {"user_inside": 0}, say=lambda t: None)
+    d.hunt()
+    d.final_check()
+    assert calls == [] and len(d.bottles(("in_bin",))) == 2 and d.outcome() == "SUCCESS"

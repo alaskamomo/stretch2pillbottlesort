@@ -222,21 +222,19 @@ def test_every_grab_is_checked_turned_away_and_a_miss_is_retried():
     io.check_in_claw_away = lambda origin=None: (turned.append("away"), next(checks))[1]
     io.turn_back = lambda: turned.append("back")
     r = grasp_skill.pick(io, tm, {"id": "b", "xyz": (1.0, 2.0, 0.05)}, read_label=False, attempts=3)
-    assert r["status"] == "picked" and r["attempts_used"] == 2 and r["verified"]
-    assert turned == ["away", "back", "away"]
+    assert r["status"] == "picked" and r["attempts_used"] == 2
+    assert turned == ["away", "back"]                        # 2nd grab is firm: no camera check needed
     assert "open the claw over its spot" in tm.moves         # weak miss: opened ABOVE the spot, not on the floor
 
 
-def test_firm_grip_not_seen_is_set_back_down_before_opening():
-    # Dec 10: a missed camera check opened the claw away from the table and the bottle fell on the floor
-    tm = FakeTM([9.0, 9.0])
+def test_firm_grip_is_held_without_a_camera_check():
+    # Dec 11: it had the bottle (effort 20 at closing, 3.3 after the lift) but the camera check missed it and it kept
+    # putting the bottle back. A firm grip is trusted: straight on, no check, never set back down.
+    tm = FakeTM([9.0])
     io = FakeIO()
-    checks = iter([False, True])
-    io.check_in_claw_away = lambda origin=None: next(checks)
+    checks = []
+    io.check_in_claw_away = lambda origin=None: (checks.append(1), False)[1]
     io.turn_back = lambda: None
     r = grasp_skill.pick(io, tm, {"id": "b", "xyz": (1.0, 2.0, 0.05)}, read_label=False, attempts=3)
-    assert r["status"] == "picked" and r["attempts_used"] == 2
-    m = tm.moves
-    i_down = m.index("lower onto the surface")
-    i_open = next(i for i, x in enumerate(m) if x == "open the claw" and i > i_down)
-    assert i_down < i_open                                   # set down at its spot, THEN opened
+    assert r["status"] == "picked" and r["attempts_used"] == 1 and checks == []
+    assert "lower onto the surface" not in tm.moves

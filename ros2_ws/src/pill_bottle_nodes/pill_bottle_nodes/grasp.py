@@ -165,9 +165,10 @@ def close_and_check(c, plan, s, move, say, log, tag="", confirm=None):
             return "held"
         say("   -> DROPPED: the effort fell to the empty level while lifting and the camera sees no bottle.")
         return "dropped"
+    # Dec 11: with the firmer squeeze the claw closes with a big spike (20+) and then settles to a normal holding
+    # effort (3-6). That settling is NOT slipping: still at the holding level after the lift = held.
     if e_end < s["effort_drop_frac"] * grip:
-        say("   -> SLIPPING: the grip loosened while lifted; the bottle is shifting in the claw.")
-        return "slipping"
+        say(f"   (effort settled from {grip:.1f} to {e_end:.1f} after closing; still at the holding level)")
     say("   -> HELD")
     if getattr(plan, "wrist_pitch", 0.0):
         move("level the wrist (bottle up for the head camera)", joint_wrist_pitch=0.0)

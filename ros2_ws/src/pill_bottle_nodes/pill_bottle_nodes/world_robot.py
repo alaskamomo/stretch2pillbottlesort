@@ -41,6 +41,9 @@ ROBOT_WORLD_SETTINGS = {
     "drive_up_max_m": 2.50,        # a bottle or the bin out of the arm's reach -> turn to face it, drive up (up to this
                                    # much per bottle), then replan. Big on purpose: where the robot starts shouldn't
                                    # matter (Dec 9: 0.40 + the start back-up = "out of reach"). 0 = never drive
+    "bin_stop_short_m": 0.10,      # driving up to the bin to drop: stop this much short (bin still in view)...
+    "bin_inch_from_m": 0.20,       # ...then, once it's this close to reaching, inch closer
+    "bin_inch_m": 0.05,            # ...this much at a time
     "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear
                                    # of the table           # all = turn and drive for a grab/drop; rotate = turn in place only (the demo);
                                    # none = never. A bottle it can't reach is reported, not driven to.
@@ -563,7 +566,7 @@ class RosIO:
         bump, hits = 0.0, 0
         rim = bin_item.get("rim_z")
         bin_odom = bin_item["xyz"]
-        for _ in range(self.p["max_base_moves"] + 1):
+        for _ in range(self.p["max_base_moves"] + 10):            # + room for inching up in small steps
             xyz, rim_now, odom = self.find_bin_here(bin_odom)
             if xyz is None:
                 rel = to_robot(self.pose(), bin_odom[:2])
@@ -583,7 +586,14 @@ class RosIO:
             self.say(f"   drop plan [{plan['next_step']}]: {plan['message']}")
             if (not plan["success"] and mode == "rotate" and plan["next_step"] == "drive_base"
                     and plan["base_translate"] > 0):
-                if not self.drive_up(xyz[:2], plan["base_translate"], "the bin"):
+                # Dec 11: drive up but stop short, where the bin is still in view; then INCH closer in small steps
+                # (if it drops out of view up close, the last place it was seen is used).
+                need = plan["base_translate"]
+                if need > self.s["bin_inch_from_m"]:
+                    step, what = need - self.s["bin_stop_short_m"], "the bin (stopping short, to keep it in view)"
+                else:
+                    step, what = min(need, self.s["bin_inch_m"]), "the bin (inching closer)"
+                if not self.drive_up(xyz[:2], step, what):
                     return False
                 continue                                         # look at the bin again and replan
             if not plan["success"]:

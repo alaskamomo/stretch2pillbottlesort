@@ -29,7 +29,10 @@ DEMO_SETTINGS = {
     "floor_tilt_head_only": -0.60, # T1a / T2 floor looks: head only, the base never moves
     "bin_check_keep_m": 0.45,      # T1b / demo: drive up until the bin's center is this far from the base center (as
                                    # close as it safely gets), look down into it, count, then back up again
-    "drive_up_max_m": 2.50,        # same as world_robot's: out of reach -> drive up (stops 0.45 m short). Big so
+    "drive_up_max_m": 2.50,
+    # Dec 11: looking DOWN into the bin was unreliable (few training pictures from that angle). In the demo the robot
+    # doesn't look inside: bottles already in it come from your answer, and it counts its own drops. T2 still looks.
+    "look_into_bin_demo": False,        # same as world_robot's: out of reach -> drive up (stops 0.45 m short). Big so
                                    # where the robot starts doesn't matter (Dec 9: "out of reach" after the back-up)
     "start_back_up_m": 0.20,       # T1b / demo: back up this much before searching, in case a bottle is on the
                                    # floor right next to the base (too close to see or grab)
@@ -335,11 +338,21 @@ class Demo:
         pan = math.atan2(math.sin(world_angle - yaw), math.cos(world_angle - yaw))
         return max(math.radians(-230.0), min(math.radians(95.0), pan))
 
+    def _no_bin_looks(self):
+        return self._out_mode() and not self.s.get("look_into_bin_demo", False)
+
     def _check_bin(self, drive=True, reach=True):
         """Look into the bin with the head camera before picking anything up: how many are already in it."""
         if getattr(self, "bin_checked", False) or self.mem.bin() is None:
             return
         self.bin_checked = True
+        if self._no_bin_looks():
+            self.bin_start = int(self.s.get("user_inside") or 0)
+            self.bin_frozen = True
+            self.note(f"Not looking into the bin: {self.bin_start} already in it (your answer); it counts its own drops.")
+            if reach:
+                self._bin_reach()
+            return
         b = self.mem.bin()
         d = 0.0
         if drive and hasattr(self.io, "drive_toward"):
@@ -598,7 +611,7 @@ class Demo:
             return
         self.dropped += 1
         self.mem.set_status(it["id"], "in_bin")
-        if self.s["check_each_drop"]:
+        if self.s["check_each_drop"] and not self._no_bin_looks():
             n = self.io.count_in_bin(self.mem.bin())
             should = self.dropped + max(len(self.bottles(("already_in_bin",))), getattr(self, "bin_start", 0))
             ok = n is not None and n >= should
@@ -664,6 +677,11 @@ class Demo:
     # ---------- 5. the end ----------
     def final_check(self):
         b = self.mem.bin()
+        if self._no_bin_looks():
+            self.mem.bin_camera_count = None
+            self.note(f"Final: {len(self.bottles(('in_bin',)))} dropped in the bin (+ {getattr(self, 'bin_start', 0)} "
+                      f"already there); {self.want_out()} to get.")
+            return None
         n = self.io.count_in_bin(b) if b is not None else None
         self.mem.bin_camera_count = n
         in_bin = len(self.bottles(("in_bin",)))

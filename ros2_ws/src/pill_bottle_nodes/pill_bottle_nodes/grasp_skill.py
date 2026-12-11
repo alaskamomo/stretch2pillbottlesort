@@ -80,8 +80,10 @@ def pick(io, tm, item, stop_after="", read_label=True, place_back=False, attempt
             #   seen     -> held, on to the bin
             #   not seen -> turn back and SET THE CLAW DOWN where the bottle was before opening it (so if it was
             #               holding it after all, the bottle goes back to its spot, never onto the floor), try again
-            if away and outcome != "hit":
-                strong = outcome in ("held", "slipping")
+            # Dec 11: a FIRM grip goes straight on (the camera check missed a bottle that was in the claw, so it
+            # kept putting it back). The camera check (turned slightly away) is only for a WEAK grip.
+            if away and outcome in ("missed", "dropped"):
+                strong = False
                 if io.check_in_claw_away(st_odom):
                     say("   -> HELD: the head camera sees it in the claw")
                     log["camera_confirmed"] = True

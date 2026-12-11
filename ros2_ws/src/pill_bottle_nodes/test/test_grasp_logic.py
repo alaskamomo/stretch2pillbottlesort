@@ -47,9 +47,10 @@ def test_held_when_effort_stays_high():
     assert moves[2] == {"joint_lift": PLAN.lift + S["lift_test"]}
 
 
-def test_slipping_when_effort_sags():
-    out, _, _ = run([-6.6, -3.1])                               # above the empty level, below half the grip
-    assert out == "slipping"
+def test_effort_settling_after_a_hard_close_is_still_held():
+    # Dec 11: closed at 20.4, settled to 3.3 while lifted, bottle in the claw. Still at the holding level = held.
+    out, _, _ = run([-20.4, -3.3])
+    assert out == "held"
 
 
 def test_dropped_when_effort_falls_to_empty():

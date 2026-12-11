@@ -30,7 +30,7 @@ def test_turn_only_turns_then_reaches_without_driving():
 
 
 def test_turn_only_out_of_reach_says_how_far_it_would_move_up():
-    s = seq((2.6, 0.0, 0.05))                 # past the 1.5 m it may drive up
+    s = seq((3.6, 0.0, 0.05))                 # past the 2.5 m it may drive up
     assert not s["ok"]
     f = s["final"]
     assert f["next_step"] == "drive_base" and f["base_translate"] > 0.5
@@ -336,7 +336,7 @@ def test_two_bottles_side_by_side_are_two_bottles():
 def test_bin_out_of_range_stops_before_grabbing():
     class IO(FakeIO):
         def bin_reach(self, b):
-            return False, 1.9, ""           # past the 1.5 m it may drive up
+            return False, 2.9, ""           # past the 2.5 m it may drive up
     io = IO([(0.0, -0.6, 0.76)], bin_xyz=(1.2, -0.2, 0.3))
     lines = []
     d = Demo(io, 1, 1, say=lines.append)

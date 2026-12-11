@@ -29,7 +29,7 @@ DEMO_SETTINGS = {
     "floor_tilt_head_only": -0.60, # T1a / T2 floor looks: head only, the base never moves
     "bin_check_keep_m": 0.45,      # T1b / demo: drive up until the bin's center is this far from the base center (as
                                    # close as it safely gets), look down into it, count, then back up again
-    "drive_up_max_m": 1.50,        # same as world_robot's: out of reach -> drive up (stops 0.45 m short). Big so
+    "drive_up_max_m": 2.50,        # same as world_robot's: out of reach -> drive up (stops 0.45 m short). Big so
                                    # where the robot starts doesn't matter (Dec 9: "out of reach" after the back-up)
     "start_back_up_m": 0.20,       # T1b / demo: back up this much before searching, in case a bottle is on the
                                    # floor right next to the base (too close to see or grab)

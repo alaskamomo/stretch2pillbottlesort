@@ -38,7 +38,7 @@ ROBOT_WORLD_SETTINGS = {
     "look_lift_above": 0.95,       # ...only when the lift is above this (the "hold it up to the camera" pose)
     "floor_tilt_below": -0.6,      # a head tilt below this is a floor look (the arm goes up to look_lift first)
     "floor_turn_rad": 0.6,         # floor looks more than this far to the side: turn the base and look past the front
-    "drive_up_max_m": 1.50,        # a bottle or the bin out of the arm's reach -> turn to face it, drive up (up to this
+    "drive_up_max_m": 2.50,        # a bottle or the bin out of the arm's reach -> turn to face it, drive up (up to this
                                    # much per bottle), then replan. Big on purpose: where the robot starts shouldn't
                                    # matter (Dec 9: 0.40 + the start back-up = "out of reach"). 0 = never drive
     "drive_stand_off_m": 0.45,     # ...but never drive closer than this to it (base center), so the base stays clear

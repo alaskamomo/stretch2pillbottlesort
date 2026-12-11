@@ -446,7 +446,7 @@ def test_turn_only_drop_gives_up_when_the_bin_is_far():
     tm = MovingTM(c)
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
-    assert not io.drop({"id": "bin", "xyz": (0.0, -2.8, 0.0), "rim_z": 0.30})     # past the 1.5 m it may drive
+    assert not io.drop({"id": "bin", "xyz": (0.0, -3.8, 0.0), "rim_z": 0.30})     # past the 2.5 m it may drive
     assert not any("translate_mobile_base" in m[1] for m in tm.moves)
 
 

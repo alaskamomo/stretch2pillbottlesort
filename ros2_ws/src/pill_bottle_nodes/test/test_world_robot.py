@@ -224,10 +224,24 @@ def test_no_lidar_refuses_to_drive():
         io.scan_robot()
 
 
+def sees_bin(io, bin_item, times=None):
+    """The head camera sees the bin at its true spot (the first `times` looks only, if given)."""
+    n = [0]
+
+    def f(bin_odom, scan=False):
+        n[0] += 1
+        if times is not None and n[0] > times:
+            return None, None, None
+        rel = wr.to_robot(io.pose(), bin_item["xyz"][:2])
+        return (rel[0], rel[1], bin_item["rim_z"]), bin_item["rim_z"], bin_item["xyz"]
+    io.find_bin_here = f
+    return n
+
+
 def test_drop_over_the_bin_uses_the_drop_plan():
     io, c, tm = make_io()
-    c.msgs["detections"] = None                         # bin not in view: uses the remembered spot and rim
     bin_item = {"id": "bin", "xyz": (0.0, -0.62, 0.0), "rim_z": 0.30}
+    sees_bin(io, bin_item)
     assert io.drop(bin_item)
     labels = [m[0] for m in tm.moves]
     assert labels.index("lift over the bin rim") < labels.index("reach over the bin") < labels.index("let go")
@@ -251,7 +265,9 @@ def test_drop_drives_and_turns_when_the_bin_is_ahead():
         steps.append(("drive", round(m, 2)))
         c.odom_pose = (x + m * math.cos(yaw), y + m * math.sin(yaw), yaw)
     io.rotate, io.translate = rotate, translate
-    assert io.drop({"id": "bin", "xyz": (1.5, 0.0, 0.0), "rim_z": 0.3})
+    b = {"id": "bin", "xyz": (1.5, 0.0, 0.0), "rim_z": 0.3}
+    sees_bin(io, b)
+    assert io.drop(b)
     assert steps[0][0] == "drive" and ("turn", 90) in steps          # drive up to it, then turn the arm toward it
     assert [m[0] for m in tm.moves][-4] == "let go"
 
@@ -434,6 +450,7 @@ def test_turn_only_drop_drives_up_to_a_bin_just_out_of_reach_and_replans():
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
     bin_item = {"id": "bin", "xyz": (0.0, -0.95, 0.0), "rim_z": 0.30}     # ~0.15 m beyond the arm
+    sees_bin(io, bin_item, times=1)              # seen once; out of view while inching up close: last spot is OK
     assert io.drop(bin_item)
     labels = [m[0] for m in tm.moves]
     drives = [m for m in tm.moves if "translate_mobile_base" in m[1]]
@@ -447,7 +464,9 @@ def test_turn_only_drop_gives_up_when_the_bin_is_far():
     tm = MovingTM(c)
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
-    assert not io.drop({"id": "bin", "xyz": (0.0, -3.8, 0.0), "rim_z": 0.30})     # past the 2.5 m it may drive
+    b = {"id": "bin", "xyz": (0.0, -3.8, 0.0), "rim_z": 0.30}
+    sees_bin(io, b)
+    assert not io.drop(b)                                                       # past the 2.5 m it may drive
     assert not any("translate_mobile_base" in m[1] for m in tm.moves)
 
 
@@ -456,7 +475,9 @@ def test_turn_only_drop_drives_up_to_a_far_bin_and_stops_short_of_it():
     tm = MovingTM(c)
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
-    io.drop({"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30})
+    b = {"id": "bin", "xyz": (0.0, -1.8, 0.0), "rim_z": 0.30}
+    sees_bin(io, b)
+    io.drop(b)
     drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
     assert drives and sum(drives) <= 1.8 - 0.45 + 1e-6        # drove toward it, never closer than the stand-off
 
@@ -713,6 +734,43 @@ def test_drop_far_bin_stops_short_then_inches_closer():
     tm = MovingTM(c)
     io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
     c.msgs["detections"] = None
-    assert io.drop({"id": "bin", "xyz": (0.0, -1.5, 0.0), "rim_z": 0.30})       # ~0.7 m beyond the arm
+    b = {"id": "bin", "xyz": (0.0, -1.5, 0.0), "rim_z": 0.30}
+    sees_bin(io, b)
+    assert io.drop(b)                                                           # ~0.7 m beyond the arm
     drives = [m[1]["translate_mobile_base"] for m in tm.moves if "translate_mobile_base" in m[1]]
     assert drives[0] > 0.3 and all(d <= 0.09 for d in drives[1:]) and len(drives) >= 2   # big step short, then inch
+
+
+def test_drop_never_moves_or_drops_without_seeing_the_bin():
+    """Dec 11: it drove to a bottle, the remembered bin spot drifted, and it reached out over the floor."""
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None                                   # the bin is never in the picture
+    looks = []
+    io.look_at_base = lambda xyz: looks.append(xyz)
+    assert not io.drop({"id": "bin", "xyz": (0.0, -1.5, 0.0), "rim_z": 0.30})
+    assert not any("translate_mobile_base" in m[1] or "rotate_mobile_base" in m[1] for m in tm.moves)
+    assert "let go" not in [m[0] for m in tm.moves]
+    assert len(looks) >= 5                                        # it scanned around with the head first
+
+
+def test_drop_seen_far_then_lost_after_a_big_drive_does_not_drop():
+    c = FakeClient(cam_matrix())
+    tm = MovingTM(c)
+    io = wr.RosIO(tm, {"look_settle_s": 0.0, "base_moves": "rotate"})
+    c.msgs["detections"] = None
+    b = {"id": "bin", "xyz": (0.0, -1.5, 0.0), "rim_z": 0.30}
+    sees_bin(io, b, times=1)                                      # seen before driving, never after
+    assert not io.drop(b)
+    assert "let go" not in [m[0] for m in tm.moves]
+
+
+def test_orientation_off_by_env(monkeypatch):
+    import importlib
+    monkeypatch.setenv("PILL_ORIENTATION", "off")
+    m = importlib.reload(wr)
+    assert m.ROBOT_WORLD_SETTINGS["use_orientation"] is False
+    monkeypatch.setenv("PILL_ORIENTATION", "on")
+    m = importlib.reload(wr)
+    assert m.ROBOT_WORLD_SETTINGS["use_orientation"] is True

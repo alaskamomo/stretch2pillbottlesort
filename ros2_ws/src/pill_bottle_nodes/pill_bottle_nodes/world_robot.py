@@ -8,6 +8,7 @@
 #   drop(bin)        T12: turn/drive until the bin is beside the arm, lift over the rim, reach, open, retract
 #   count_in_bin     bottles the head camera sees inside the bin's box
 import math
+import os
 import time
 
 import cv2
@@ -58,7 +59,13 @@ ROBOT_WORLD_SETTINGS = {
     # claw. The bottle's old spot on the table is ignored (a bottle still sitting there never counts as held).
     "check_turn_deg": 30.0,
     "claw_moved_m": 0.10,          # a bottle the camera sees in the claw must be this far from where it was sitting
-    "claw_not_bin_m": 0.20,        # a "bin" detected this close to the claw is the claw holding a bottle: ignored
+    "claw_not_bin_m": 0.20,
+    # Dec 11: upright / knocked-over guessing OFF for the demo (it called upright bottles knocked over and used the
+    # wrong grab). Off = every bottle is upright (normal grab). run_laptop.sh sets PILL_ORIENTATION=off for the demo.
+    "use_orientation": os.environ.get("PILL_ORIENTATION", "on").lower() != "off",
+    "bin_scan_deg": (30, -30, 60, -60, 90, -90, 135, -135, 180),   # head scan (from where it thinks the bin is)
+    "bin_memory_drive_m": 0.20,    # up close only: if the bin drops out of view, its last seen spot may be used
+                                   # for at most this much driving. Otherwise it must SEE the bin before moving.        # a "bin" detected this close to the claw is the claw holding a bottle: ignored
     # FLOOR bottles (Dec 10): before looking for one to grab it, turn the base to face it (the arm side is then out of
     # the picture) and back up if it's too close for the head camera to see/measure.
     "floor_below_m": 0.30,         # a bottle lower than this is on the floor
@@ -268,6 +275,8 @@ class RosIO:
                                          upright_top_min=self._param("upright_top_min_m"),
                                          lying_top_max=self._param("lying_top_max_m"))
                 xyz = tuple(float(v) for v in info_b["center"])
+                if not self.s.get("use_orientation", True):
+                    info_b = dict(info_b, orientation="upright", tilt_deg=0.0)
                 extra.update(orientation=info_b["orientation"], tilt_deg=round(info_b["tilt_deg"]),
                              surface_z=round(info_b["surface_z"], 3), axis_yaw=round(info_b["axis_yaw"], 3),
                              num_points=int(len(pts)),
@@ -548,8 +557,10 @@ class RosIO:
         return out
 
     # ---------- the bin ----------
-    def find_bin_here(self, bin_odom):
-        """Look at the remembered bin; return (xyz_base, rim_z) from a fresh view, or from memory if not seen."""
+    def find_bin_here(self, bin_odom, scan=False):
+        """Look at the remembered bin; return (xyz_base, rim_z, odom) from a fresh view, or Nones if not seen.
+        scan=True: not where it should be (odometry drifts after driving and turning, Dec 11) -> pan the head
+        around until it's in the picture."""
         pose = self.pose()
         rel = to_robot(pose, bin_odom[:2])
         self.look_at_base((rel[0], rel[1], 0.2))
@@ -559,6 +570,25 @@ class RosIO:
         if seen:
             kind, xyz, odom, extra = max(seen, key=lambda x: x[3]["confidence"])
             return xyz, extra["rim_z"], odom
+        if not scan:
+            return None, None, None
+        self.say("   the bin isn't where I expected it: scanning with the head to find it")
+        r = min(max(math.hypot(rel[0], rel[1]), 0.8), 2.5)
+        a0 = math.atan2(rel[1], rel[0])
+        for dd in self.s["bin_scan_deg"]:
+            a = a0 + math.radians(dd)
+            try:
+                self.look_at_base((r * math.cos(a), r * math.sin(a), 0.2))
+            except Exception as e:
+                if "cancel" in str(e).lower():
+                    raise
+                continue                                    # past the head's pan limit
+            det, depth, info = self.frame(masks=False)
+            seen = self.locate(det, depth, info, kinds=("bin",))
+            if seen:
+                kind, xyz, odom, extra = max(seen, key=lambda x: x[3]["confidence"])
+                self.say(f"   found the bin ({math.hypot(xyz[0], xyz[1]):.2f} m away); using where I see it now")
+                return xyz, extra["rim_z"], odom
         return None, None, None
 
     def drop(self, bin_item):
@@ -566,16 +596,23 @@ class RosIO:
         bump, hits = 0.0, 0
         rim = bin_item.get("rim_z")
         bin_odom = bin_item["xyz"]
+        seen_at = None                             # self._driven when the bin was last SEEN in this drop
         for _ in range(self.p["max_base_moves"] + 10):            # + room for inching up in small steps
-            xyz, rim_now, odom = self.find_bin_here(bin_odom)
+            # Dec 11: it must SEE the bin before it moves toward it or drops (it drove 2 m to a bottle, the remembered
+            # bin spot drifted, and it reached out over the floor). Memory only for a few cm of inching up close.
+            may_remember = seen_at is not None and self._driven - seen_at <= self.s["bin_memory_drive_m"]
+            xyz, rim_now, odom = self.find_bin_here(bin_odom, scan=not may_remember)
             if xyz is None:
-                rel = to_robot(self.pose(), bin_odom[:2])
-                if rim is None:
-                    self.say("   can't see the bin and don't know its height; not dropping")
+                if not may_remember or rim is None:
+                    self.say("   can't see the bin: not moving toward it and not dropping (still holding the bottle)")
                     return False
+                rel = to_robot(self.pose(), bin_odom[:2])
+                self.say(f"   the bin is out of view up close; using where I saw it "
+                         f"{(self._driven - seen_at) * 100:.0f} cm of driving ago")
                 xyz = (rel[0], rel[1], rim)
             else:
                 rim, bin_odom = rim_now, odom
+                seen_at = self._driven
             wrist = self.c.position("link_wrist_yaw")
             grasp_c = self.c.position("link_grasp_center")
             g0 = grasp_center_at_yaw0(wrist, grasp_c)
@@ -609,6 +646,7 @@ class RosIO:
                     self.say("   the bin is out of the arm's reach and base driving is off; not dropping")
                     return False
                 self.translate(plan["base_translate"])
+                self._driven += abs(plan["base_translate"])
                 continue
             m = self.tm.move
             try:

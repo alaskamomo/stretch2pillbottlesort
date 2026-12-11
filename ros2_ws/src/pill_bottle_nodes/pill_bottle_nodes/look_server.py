@@ -147,8 +147,11 @@ class LookServer(SkillServer):
         def desc(k, o, e):
             if k != "bottle":
                 return f"{k} ({o[0]:+.2f}, {o[1]:+.2f})"
-            w = "in the bin" if e.get("in_bin") else ("upright" if e.get("orientation") == "upright" else "knocked over")
-            return f"bottle ({o[0]:+.2f}, {o[1]:+.2f}) {w}" + (f" [{e['why']}]" if e.get("why") else "")
+            show = self.io.s.get("use_orientation", True)
+            w = "in the bin" if e.get("in_bin") else ("" if not show else
+                                                     "upright" if e.get("orientation") == "upright" else "knocked over")
+            return (f"bottle ({o[0]:+.2f}, {o[1]:+.2f})" + (f" {w}" if w else "")
+                    + (f" [{e['why']}]" if e.get("why") and show else ""))
         self.say(f"look: {', '.join(desc(k, o, e) for k, _b, o, e in found) or 'nothing'}")
         return res
 

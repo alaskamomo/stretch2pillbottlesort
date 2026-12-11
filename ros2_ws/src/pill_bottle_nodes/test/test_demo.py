@@ -689,3 +689,14 @@ def test_demo_never_looks_down_into_the_bin():
     d.hunt()
     d.final_check()
     assert calls == [] and len(d.bottles(("in_bin",))) == 2 and d.outcome() == "SUCCESS"
+
+
+def test_demo_orientation_off_means_upright_and_no_word(monkeypatch):
+    """Dec 11: upright bottles were called knocked over in the demo; PILL_ORIENTATION=off removes it."""
+    import importlib
+    import pill_bottle_nodes.demo as dm
+    monkeypatch.setattr(dm, "SHOW_ORIENTATION", False)
+    it = {"orientation": "lying"}
+    assert dm.orient_text(it, ", ") == ""
+    monkeypatch.setattr(dm, "SHOW_ORIENTATION", True)
+    assert dm.orient_text(it, ", ") == ", knocked over"

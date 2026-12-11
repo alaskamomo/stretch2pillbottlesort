@@ -99,6 +99,9 @@ for name in "${NAMES[@]}"; do
   last_mode="$mode"
 
   log="$LOGDIR/$name.nodes.log"
+  # Dec 11: no upright / knocked-over guessing in the demo (every bottle gets the normal grab).
+  # DEMO_ORIENTATION=on ./run_laptop.sh demo  turns it back on. Other tests keep it.
+  if [ "$name" = "demo" ]; then export PILL_ORIENTATION="${DEMO_ORIENTATION:-off}"; else export PILL_ORIENTATION=on; fi
   if [ "$stage" = "bt" ]; then
     setsid ros2 launch bottle_tracking bottle_tracking.launch.py model_path:="$MODEL" >"$log" 2>&1 &
     cmd="${cmd/BT_PARAMS/$(ros2 pkg prefix bottle_tracking)/share/bottle_tracking/config/params.yaml}"

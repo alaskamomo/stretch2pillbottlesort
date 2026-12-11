@@ -16,6 +16,7 @@
 # io must provide: pose(), look(pan) -> [(kind, xyz_odom, extra)], pick(item, attempts) -> dict, drop(bin) -> bool,
 # count_in_bin(bin) -> int | None, and (for plan_all) plan_for(item) -> plan dict from orientation_grasp.
 import math
+import os
 import time
 
 from .world import WORLD_SETTINGS, WorldMemory
@@ -65,6 +66,14 @@ GRAB_TEXT = {
 
 def xyz_text(p):
     return f"({p[0]:+.2f}, {p[1]:+.2f}, {p[2]:+.2f}) m"
+
+
+SHOW_ORIENTATION = os.environ.get("PILL_ORIENTATION", "on").lower() != "off"   # Dec 11: off for the demo
+
+
+def orient_text(it, pre="", post=""):
+    """'upright' / 'knocked over' for printouts, or nothing when orientation is off."""
+    return f"{pre}{orientation_word(it.get('orientation'))}{post}" if SHOW_ORIENTATION else ""
 
 
 def orientation_word(o):
@@ -179,8 +188,8 @@ class Demo:
                 new.append(it)
                 n, of = (self.out_found(), self.want_out()) if self._out_mode() else (self.found_total(), self.want_bottles)
                 self.note(f"Bottle {n} of {of}" + (" outside the bin" if self._out_mode() else "")
-                          + f": {it['id']} at {xyz_text(it['xyz'])}, "
-                          f"{orientation_word(it.get('orientation'))}" + (", on the floor" if self.on_floor(it) else ""))
+                          + f": {it['id']} at {xyz_text(it['xyz'])}" + orient_text(it, ", ")
+                          + (", on the floor" if self.on_floor(it) else ""))
         return new
 
     def _floor_pass(self, pans, on_new=None, world=False):
@@ -312,7 +321,7 @@ class Demo:
         lines = ["Coordinates (odom frame, m; the robot started at (0, 0) facing +x):",
                  f"  Bin: {xyz_text(b['xyz']) if b else 'not found'}"]
         for i, it in enumerate(self.bottles(), 1):
-            lines.append(f"  Bottle {i} ({it['id']}): {xyz_text(it['xyz'])}  {orientation_word(it.get('orientation'))}"
+            lines.append(f"  Bottle {i} ({it['id']}): {xyz_text(it['xyz'])}{orient_text(it, '  ')}"
                          f"{', floor' if self.on_floor(it) else ''}  [{it.get('status')}]")
         return lines
 
@@ -560,7 +569,7 @@ class Demo:
                       "the floor)")
             self.mem.set_status(it["id"], "not_picked", why="on the floor (you said not to check the floor)")
             return
-        self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])} ({orientation_word(it.get('orientation'))}): picking it up")
+        self.note(f"[{k}] {it['id']} at {xyz_text(it['xyz'])}{orient_text(it, ' (', ')')}: picking it up")
         if not self.avoid_bin(it):
             self.mem.set_status(it["id"], "not_picked", why="the bin is in the way from every angle it can reach")
             return
@@ -750,7 +759,8 @@ def summarize_plan(seq, it, s=None):
     s = {**DEMO_SETTINGS, **(s or {})}
     floor = float(it.get("surface_z", 1.0) or 0.0) < s["floor_z"]
     words = orientation_word(it.get("orientation"))
-    where = words + (" on the floor" if floor else "")
+    where = (words + (" on the floor" if floor else "")) if SHOW_ORIENTATION else \
+        ("on the floor" if floor else "on the table")
     out = {"ok": bool(seq["ok"]), "grab": "", "turn_deg": 0.0, "move_up_m": 0.0, "back_up_m": 0.0,
            "orientation": words, "floor": floor}
     turns = sum(st["base_rotate"] for st in seq["steps"] if st["next_step"] == "rotate_base" and st["success"])

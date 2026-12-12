@@ -9,6 +9,16 @@ Perception is a custom **YOLO v12** detector (`pill_bottle`, `cap`, `label`, `bi
 **SAM 3** masks can be added for the moments where a box isn't precise enough (around the bin). All of it runs as ROS 2
 Humble nodes in Python.
 
+## Demo video
+
+<a href="media/demo_video.mp4"><img src="media/demo_thumbnail.jpg" alt="Stretch 2 reaching for a pill bottle" width="270"></a>
+
+[▶ Watch the demo video](media/demo_video.mp4) (4:36, no sound, clips sped up 1.5x)
+
+1. **Early development (CAR Lab):** gripper movement only, no full-body motion, using color-based detection.
+2. **YOLO identification and ROS 2:** the robot puts a pill bottle in the bin, then finds, picks up and puts down pill
+   bottles using the YOLO detector.
+
 ## How it works
 
 1. **Look:** the head sweeps left to right. YOLO finds the bottles and the bin, and depth turns each box into a 3D position
